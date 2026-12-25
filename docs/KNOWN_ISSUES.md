@@ -58,9 +58,10 @@ These are present in the code and reachable, but were not part of the acceptance
   `devices/FP6.toml` says; the recovery does not tell the two editions apart. Its RAM figure is measured.
 - **Translations:** texts for the port's new pages exist in all 15 languages. Their wording in languages other than
   English has not been reviewed by native speakers.
-- **CI:** the GitHub workflow lints, tests and builds the FP6 image ([BUILDING.md](BUILDING.md) §8). It has been
-  checked locally (`actionlint`, and its commands on a computer) but not yet run on GitHub's servers. It does not
-  build the other `devices/*.toml`, publishes no images and keeps no firmware or image in GitHub's caches.
+- **CI:** the GitHub workflow lints, tests and builds the FP6 image ([BUILDING.md](BUILDING.md) §8).
+  [Build #1](https://github.com/geregtigheid/skyward-fp6/actions/runs/51752532626) passed both jobs on 2026-12-25, with
+  the exact reference image SHA-256. It does not build the other `devices/*.toml`, publishes no images and
+  keeps no firmware or image in GitHub's caches.
 - **Test fixtures:** `crates/skyward-programs/tests/described/` holds text files taken from each phone's stock
   firmware (init scripts, service descriptions, build properties; programs as empty files): upstream's for the
   Xiaomi and Redmi phones and the port's for the FP6 (`described/FP6`). Many carry their vendors' copyright notices.

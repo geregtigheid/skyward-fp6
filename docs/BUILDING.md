@@ -157,8 +157,9 @@ These sources, built by the script with the tools of §1, give:
 | Image | `target/fp6/skyward-fp6.img`, 104 857 600 bytes |
 | SHA-256 | `6fc2fd05df3df154bf6f17fcc582d5ec64b591a96c31acde16404f7607d93d63` |
 
-This holds for these sources unchanged. Any change to them, even to a comment in `devices/FP6.toml` (which is
-copied into the image), gives another SHA-256; a changed build is not expected to match it.
+This holds when the build inputs are unchanged. Changes to the image contents, even to a comment in
+`devices/FP6.toml` (which is copied into the image), give another SHA-256; documentation-only edits do not
+change the image.
 
 Before publication this was checked from scratch on 2026-12-24 (Ubuntu 22.04, x86_64), each time in a new, empty home
 folder of a sandbox that saw the system's own programs and none of the computer's other files: the repository was
@@ -216,5 +217,7 @@ A SHA-256 other than the reference one is a warning on ordinary runs, since any 
 image. For unchanged sources it means the build was not reproduced. Run by hand with **require_reference** ticked,
 the workflow fails on it instead.
 
-The workflow has been checked with `actionlint` and its commands run on a computer as described in §6; whether it
-passes on GitHub's servers is known only once it runs there.
+The workflow was also run successfully on GitHub on 2026-12-25:
+[Build #1](https://github.com/geregtigheid/skyward-fp6/actions/runs/51752532626) at commit `780d483`, with
+`require_reference` enabled. Both jobs passed (8 min 14 s in total); the image matched the reference SHA-256
+in §6. No image was published.

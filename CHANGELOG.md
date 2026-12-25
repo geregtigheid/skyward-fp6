@@ -4,6 +4,13 @@ Port revisions on top of upstream Skyward 0.5.1 (`43ec6da`). The version printed
 `0.5.1`. Details: [docs/PORTING_HISTORY.md](docs/PORTING_HISTORY.md) and
 [docs/CHANGES_FROM_UPSTREAM.md](docs/CHANGES_FROM_UPSTREAM.md).
 
+## Publication: GitHub build and documentation (2026-12-25)
+- [Build #1](https://github.com/geregtigheid/skyward-fp6/actions/runs/51752532626) at commit `780d483` passed both jobs, including
+  the strict reference image check (`6fc2fd05df3df154bf6f17fcc582d5ec64b591a96c31acde16404f7607d93d63`). No image was published.
+- The English and Russian READMEs explain the practical differences from Skyward 0.5.1, the Data/Media boundary,
+  the reasons for protecting device-specific data, and the status of omitted and untested features.
+- Documentation only; the recovery code, device configuration and reference image are unchanged.
+
 ## Publication: corrections after review (2026-12-24)
 - The tested phone is named correctly: a **Fairphone (Gen. 6+)**. Earlier documents said Gen. 6. The Gen. 6 runs
   the same firmware but was never tried.

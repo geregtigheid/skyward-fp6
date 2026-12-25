@@ -73,7 +73,7 @@ See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and, for experiments with a loc
 
 ## Verified on the phone
 These were checked on that Fairphone (Gen. 6+) during the port's acceptance tests:
-- Booting into Skyward from the recovery partition: display, the ESWIN touch screen, the menu after about 15 s.
+- Booting into Skyward from the recovery partition: display and ESWIN touch screen.
 - Decryption of the data partition (file-based encryption with hardware-wrapped keys) with the screen-lock PIN.
 - Root ADB, and MTP to the computer for internal storage and the microSD card (FAT32), at the same time as ADB.
 - Backup to the microSD card or internal storage, with verification. A computer-side checker, `skyward-check`, is included.
@@ -84,27 +84,100 @@ These were checked on that Fairphone (Gen. 6+) during the port's acceptance test
   `blkid` and `hexdump` in the terminal.
 - Fastbootd. Rebooting to Android after Skyward has synced the media.
 
-Present in the code but **not tested on the phone**: installing ZIP and OTA packages, Wi‑Fi (configured, its page
-is offered), dual boot, USB OTG drives, rebooting to the bootloader and powering off from Skyward's menu, the file
-manager's other actions. **Switched off or not available** on the FP6: Skyward's self-update, the online check for
-system updates, vibration, and logd. Details: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
-
 ## Differences from upstream Skyward (summary)
-- **Fairphone support:** device file; fstab found by the boot suffix; the Android 14 kernel module layout; persist
-  where the stock fstab puts it; brightness without Xiaomi properties; touch in any multitouch slot; the audio DSP
-  started for battery data; an AVB footer that keeps the stock rollback index.
-- **SELinux:** the stock FP6 recovery enforces SELinux; the packer makes all domains permissive.
-- **Backup and restore:** microSD as a backup place; checks before the first write and an interruption marker;
-  Advanced Restore with Merge and Mirror; one classifier for Data, Media, keys and TEE-bound data; persist backed
-  up but never restored; a fixed copy of the `tar` crate.
-- **MTP:** internal storage and the microSD card, coordinated with backup and restore jobs.
-- **Control:** a Power-key scheme with hints, a page stack, a start screen until the touch screen is ready.
-- **Utilities:** `blkid`, `hexdump`, a clock setting, a charging indicator, a stderr log that hides secrets.
-- **Build and CI:** `skyward-pack stock` also reads Fairphone's factory packages; the GitHub workflow builds the FP6
-  image only and keeps nothing of it on GitHub.
 
-Full list: [docs/CHANGES_FROM_UPSTREAM.md](docs/CHANGES_FROM_UPSTREAM.md) ·
-history: [docs/PORTING_HISTORY.md](docs/PORTING_HISTORY.md) · [CHANGELOG.md](CHANGELOG.md).
+This comparison is with the original Skyward **0.5.1** on Xiaomi/Redmi, not with newer upstream releases.
+The familiar recovery interface and basic functions are retained. The Fairphone port concentrates on
+local backup, restore, removable storage and safe handling of user data.
+
+### Backup, restore and wipe: what changes for you
+
+- **Backup directly to microSD.** Upstream offered internal storage and USB drives. The Fairphone port adds
+  the microSD card as a separate destination, without first copying a backup to internal storage.
+- **Data and Media follow the same rules across operations.** Upstream already distinguished application data
+  from internal storage, but used separate exclusion lists and its Classic Wipe could erase more than the Media
+  backup contains. The port uses shared rules for backup, restore and Advanced Wipe, and protects one category
+  from being overwritten or deleted by operations on the other.
+
+  | Category | Included | Not included |
+  |---|---|---|
+  | **Data** | Apps, application data, accounts and system settings, including shared app folders such as `/data/media/<user>/Android` and `/data/media/obb` | Personal Media files, encryption and screen-lock keys, TEE-bound data, regenerable caches and the second system |
+  | **Media** | Photos, videos, documents, downloads and other personal files in internal storage, including files directly in `/data/media` | App folders belonging to Data, and `Skyward/backups` directories |
+
+  The same boundary applies to Advanced Restore and Advanced Wipe. For example, restoring Data must not delete
+  a photo merely because its path conflicts with an archive entry. The existing Classic Wipe remains available;
+  do not confuse it with the more selective Advanced Wipe.
+- **Advanced Restore: choose what happens to extra Media files.** Merge (default) restores files from the
+  backup and keeps other files. Mirror restores files and removes extra files within Media, but only after a
+  preview of the deletion list and explicit confirmation. Data is restored to the backup's state within its own
+  scope; the Media mode does not change this.
+- **Advanced Wipe:** clear app data, wipe only personal Media while keeping app folders and backups, or clear Data
+  while retaining encryption keys, screen-lock material, TEE-bound data and personal Media. The last option is
+  intended to be followed by a Data restore before booting Android; it is not a factory reset.
+- **More reliable restores.** Additional checks before writing, verification after backup, per-file
+  Skip / Skip all similar / Abort for recoverable errors, and a persistent interruption marker so an unfinished
+  restore can be retried. A damaged archive or a critical storage error is not silently ignored.
+- **Backup checker on a computer.** `skyward-check` verifies an archive's size, hashes and structure without
+  writing to the phone.
+- **A corrected tar dependency.** A PAX parsing defect in the `tar` library used by Skyward 0.5.1 prevented
+  Data archives with certain binary extended attributes from being restored on the Fairphone. The port
+  includes the length-based parsing fix (see the attribution in `third_party/tar/SKYWARD.md`).
+
+### Safer handling of device-specific data
+
+- **EFS and persist:** the EFS backup includes the Fairphone's modem-related partitions and a complete copy of
+  `persist` (which contains calibration and device-specific secure data). The copy is useful for preservation,
+  but recovery deliberately refuses to write `persist` back, even from a selected EFS backup. An old copy could
+  disagree with the phone's current secure hardware state. This is not a claim that other EFS partitions are
+  safe to restore in every situation.
+- **Keys and biometric data:** the original exclusion of encryption keys is retained; the port extends the
+  device-specific exclusions to protect Fairphone TEE storage and face templates alongside fingerprints.
+  A Data restore does not roll security state back. It cannot guarantee that app secrets or biometric enrollment
+  will survive a factory reset.
+- **Logs:** recovery now keeps its own diagnostic log; PINs and terminal input are not printed to that log.
+  SELinux in the recovery is permissive and root ADB remains unauthenticated, as explained in
+  [Security](#security-in-one-paragraph).
+
+### File transfer, everyday use and hardware adaptation
+
+- **MTP shows two separate storage locations:** internal storage (after decryption) and the inserted microSD card.
+  A backup or restore can temporarily restrict MTP access to the storage it uses so the computer does not modify
+  that storage at the same time. Eject and reboot coordinate pending writes, sync and storage access.
+- **Controls:** short Power switches the screen off or wakes it; the volume keys select an action, and holding
+  Power for about three seconds then releasing it executes the selected action. Fastbootd retains upstream's
+  volume/Power controls. Nested pages return to the correct previous screen.
+- **Utilities:** manual clock setting without Wi-Fi, charging indication and the terminal commands
+  `blkid` and `hexdump`. The recovery waits for the touch screen to become usable rather than presenting
+  an unresponsive menu.
+- **Fairphone-specific support:** display brightness, touchscreen reporting, kernel modules, mount points,
+  battery reporting, USB, and startup of the phone's own secure services were adapted to this hardware.
+  The original decryption mechanism is retained. The stock recovery rollback index is preserved; the output
+  is not signed with a user's AVB key. These are porting changes, not claims about bugs or performance on Xiaomi.
+
+### Functions not provided or not validated on Fairphone
+
+| Feature from upstream | Status in this port |
+|---|---|
+| Skyward self-update from GitHub | Deliberately disabled in the default build; no self-update page. |
+| Online Android updates from Recovery | Not provided: the Xiaomi update client has not been replaced by a Fairphone client. This does not disable updates in Android itself. |
+| Wi-Fi | Configured, but further work and hardware validation were deferred. Its page remains available. |
+| Dual Boot | Retained from upstream, deliberately not developed or tested on Fairphone. Do not rely on it. |
+| ZIP/OTA installation and USB OTG | Retained, not validated on the tested phone. |
+| Vibration | Not implemented for Fairphone's vibrator. |
+| logd / logcat in Recovery | Not implemented; use the recovery's own diagnostic log instead. |
+
+Rebooting to the bootloader, powering off from the recovery menu, and the remaining file-manager actions were
+not part of the hardware acceptance tests. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+### Building and distribution
+
+Unlike upstream's prebuilt releases, this port publishes source code only. The build obtains the matching stock
+recovery from Fairphone, checks its SHA-256, and builds the image locally. The GitHub workflow builds and tests
+the same sources and checks the image against the reference SHA-256, without publishing the image or firmware.
+See [successful GitHub build #1](https://github.com/geregtigheid/skyward-fp6/actions/runs/51752532626).
+
+For implementation details and attribution see [docs/CHANGES_FROM_UPSTREAM.md](docs/CHANGES_FROM_UPSTREAM.md);
+for the development history see [docs/PORTING_HISTORY.md](docs/PORTING_HISTORY.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Building
 You need Linux x86_64 with a C compiler, `git`, `curl` and `unzip`, and, all from their official sources:

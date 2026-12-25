@@ -54,7 +54,7 @@ Size of the change, without the test fixtures and `third_party/`:
 - **[P]** Faster start:
   - `pd-mapper` and ADSP are started early, and the touch module loads in the background;
   - a start screen stays up until the touch screen is usable, with a fall-back to hardware keys after 20 s;
-  - on the tested phone the menu appears after about 15 s instead of 26 s.
+  - on the tested Fairphone the menu appeared after about 15 s instead of 26 s in earlier revisions of this port; no comparison with Xiaomi boot times was made.
 
   Where: `skyward-ui/src/boot.rs`, `skyward/src/main.rs`, `devices/FP6.toml`.
 - **[P]** If the recovery process is restarted, it takes over what is already there: mounts, the open data
@@ -114,6 +114,13 @@ Size of the change, without the test fixtures and `third_party/`:
   - The defect is in upstream's dependency, so it can affect upstream Skyward on any phone with such attributes.
 
 ## 5. Data and Media separation
+Upstream 0.5.1 already separated application data from user Media in its backup format, including the
+shared app directories in Data. The port did not invent the two categories: it unified the rules used by
+backup, restore and Advanced Wipe so each operation respects the same boundary. In particular, upstream's
+Classic Wipe of internal storage is broader than a Media backup; the new Advanced Media wipe is narrower.
+Path and file-type conflicts must not delete an object belonging to the other category. This is a change to
+the restore and wipe safeguards, not evidence that every upstream backup on Xiaomi mixed the categories.
+
 - **[P]** A single classifier (`skyward-backup/src/layout.rs`) decides what each place in `/data` is:
   - keys (FBE, lock screen, keystore, Gatekeeper);
   - TEE-bound data;

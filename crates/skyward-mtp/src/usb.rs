@@ -7,6 +7,7 @@
 use crate::codes::{container, request, response};
 use crate::dataset::{self, Header, HEADER};
 use anyhow::{Context, Result};
+use std::time::{Duration, Instant};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -427,6 +428,24 @@ fn note(line: &str) {
     let _ = skyward_sys::kmsg(&format!("mtp: {line}"));
 }
 
+/// When a wait for a request gives up, nothing having come: `limit` after
+/// it first applies in the wait, and not later for whatever wakes the wait
+/// meanwhile, the phone, the control endpoint or events going (dev8.4
+/// review: each such wake started the limit again). No limit, no deadline.
+fn idle_deadline(limit: Option<Duration>, deadline: Option<Instant>, now: Instant) -> Option<Instant> {
+    match (limit, deadline) {
+        (None, _) => None,
+        (Some(_), Some(d)) => Some(d),
+        (Some(l), None) => Some(now + l),
+    }
+}
+
+/// The poll's timeout in milliseconds for `deadline`: none without one,
+/// 0 once it has passed.
+fn poll_timeout(deadline: Option<Instant>, now: Instant) -> i32 {
+    deadline.map_or(-1, |d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32)
+}
+
 /// How waiting for a request ended, short of the request ending.
 enum Interrupted {
     Cancel,
@@ -435,6 +454,8 @@ enum Interrupted {
     Woken,
     /// The other descriptor waited on has something.
     Changed,
+    /// Nothing came in the time allowed (dev8.4).
+    Idle,
 }
 
 /// What came while waiting for a command.
@@ -664,7 +685,7 @@ impl Port {
     /// endpoint is answered and events go as the computer takes them; a
     /// cancel, the function going, the phone waking the thread or `also`
     /// having something ends the wait with the request still in flight.
-    fn finish(&mut self, key: u64, also: Option<RawFd>) -> Result<Result<i64, Interrupted>, Halt> {
+    fn finish(&mut self, key: u64, also: &[RawFd], deadline: Option<Instant>) -> Result<Result<i64, Interrupted>, Halt> {
         loop {
             let mut result = None;
             for (k, res) in self.aio.ended()? {
@@ -678,19 +699,27 @@ impl Port {
             if let Some(res) = result {
                 return Ok(Ok(res));
             }
-            // poll passes over a descriptor below zero.
-            let mut fds = [
+            // What else is waited on comes after the three of the port,
+            // one for each storage followed.
+            let mut fds = vec![
                 libc::pollfd { fd: self.aio.done.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.ep0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.wake, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: also.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
-            if unsafe { libc::poll(fds.as_mut_ptr(), 4, -1) } < 0 {
+            fds.extend(also.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
+            // With a deadline, the request not ended by it ends the wait;
+            // what wakes the poll meanwhile does not move it (dev8.4 review).
+            let timeout = poll_timeout(deadline, Instant::now());
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(e.into());
+            }
+            if ready == 0 {
+                return Ok(Err(Interrupted::Idle));
             }
             if fds[1].revents != 0 {
                 match self.control()? {
@@ -702,7 +731,7 @@ impl Port {
             if fds[2].revents != 0 {
                 return Ok(Err(Interrupted::Woken));
             }
-            if fds[3].revents != 0 {
+            if fds[3..].iter().any(|f| f.revents != 0) {
                 return Ok(Err(Interrupted::Changed));
             }
         }
@@ -749,8 +778,17 @@ impl Port {
     /// cancel gives it up, as does the function going, or the phone
     /// waking the thread when `stop` says that ends the transfer.
     fn wait(&mut self, key: u64, stop: &mut dyn FnMut() -> bool) -> Result<usize, Halt> {
+        self.wait_idle(key, stop, &|| None)
+    }
+
+    /// [`Port::wait`], given up as well where nothing comes for as long as
+    /// `idle` says at the time (dev8.4): the endpoints halt, as for a
+    /// transfer broken off.
+    fn wait_idle(&mut self, key: u64, stop: &mut dyn FnMut() -> bool, idle: &dyn Fn() -> Option<Duration>) -> Result<usize, Halt> {
+        let mut deadline = None;
         loop {
-            let interrupted = match self.finish(key, None) {
+            deadline = idle_deadline(idle(), deadline, Instant::now());
+            let interrupted = match self.finish(key, &[], deadline) {
                 Ok(Ok(res)) => {
                     return match self.moved(res) {
                         Err(Halt::Aborted(e)) => {
@@ -768,6 +806,11 @@ impl Port {
             };
             match interrupted {
                 Interrupted::Changed => unreachable!("a transfer waits on nothing else"),
+                Interrupted::Idle => {
+                    self.abort(key, true)?;
+                    let limit = idle().unwrap_or_default();
+                    return Err(Halt::Aborted(io::Error::new(ErrorKind::TimedOut, format!("nothing more of the data came in {} s", limit.as_secs()))));
+                }
                 Interrupted::Woken if !stop() => {}
                 Interrupted::Woken => {
                     self.abort(key, true)?;
@@ -792,10 +835,10 @@ impl Port {
     }
 
     /// The next command, or what came before it: the phone waking the
-    /// thread, or `watch` having something. The read stays in flight for
+    /// thread, or one of `watch` having something. The read stays in flight for
     /// the next call. A packet of nothing, which ends the data before it,
     /// is passed over, as is a cancel while no transaction is under way.
-    pub fn command(&mut self, watch: Option<RawFd>) -> Result<Next, Halt> {
+    pub fn command(&mut self, watch: &[RawFd]) -> Result<Next, Halt> {
         loop {
             let key = match &self.reading {
                 Some((key, _)) => *key,
@@ -807,7 +850,7 @@ impl Port {
                     key
                 }
             };
-            match self.finish(key, watch) {
+            match self.finish(key, watch, None) {
                 Ok(Ok(res)) => {
                     let (_, buf) = self.reading.take().expect("the command read was under way");
                     let n = self.moved(res)?;
@@ -818,6 +861,7 @@ impl Port {
                 Ok(Err(Interrupted::Cancel)) => {}
                 Ok(Err(Interrupted::Woken)) => return Ok(Next::Woken),
                 Ok(Err(Interrupted::Changed)) => return Ok(Next::Changed),
+                Ok(Err(Interrupted::Idle)) => unreachable!("a command is waited for with no limit"),
                 Ok(Err(Interrupted::Disconnect)) => {
                     self.stop_reading()?;
                     return Err(Halt::Disconnected);
@@ -931,9 +975,12 @@ impl Port {
     /// or `unbounded`, with a short packet after the first transfer. Once
     /// `sink` fails, the rest is read and dropped: the header, the bytes
     /// `sink` took, and its error.
+    /// Nothing coming for as long as `idle` says, where it says, gives the
+    /// data phase up (dev8.4).
     pub fn receive(
         &mut self,
         stop: &mut dyn FnMut() -> bool,
+        idle: &dyn Fn() -> Option<Duration>,
         unbounded: bool,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(Header, u64, Option<io::Error>), Halt> {
@@ -941,7 +988,10 @@ impl Port {
         // The first piece, past any packet of nothing that ended the data
         // before.
         let first = loop {
-            let n = self.transfer(&mut bufs[0], false, stop)?;
+            // Safety: the buffer is borrowed until the wait has seen the
+            // request end.
+            let key = unsafe { self.start(bufs[0].as_mut_ptr(), CHUNK, false)? };
+            let n = self.wait_idle(key, stop, idle)?;
             if n > 0 {
                 break n;
             }
@@ -990,7 +1040,7 @@ impl Port {
                 }
             }
             let Some((key, asked)) = next else { break };
-            let got = self.wait(key, stop)?;
+            let got = self.wait_idle(key, stop, idle)?;
             (len, more) = take(got, got == asked, &mut left);
             (cur, from) = (1 - cur, 0);
         }
@@ -1044,3 +1094,32 @@ impl Port {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// dev8.4 review: the limit on nothing coming counts from when it first
+    /// applies in a wait; wakes of the wait meanwhile do not move it on.
+    #[test]
+    fn what_wakes_a_wait_does_not_put_off_its_deadline() {
+        let start = Instant::now();
+        let limit = Some(Duration::from_secs(20));
+        assert_eq!(idle_deadline(None, None, start), None);
+        let mut deadline = idle_deadline(None, None, start);
+        // The limit comes into force at 3 s, as the storage is let go of.
+        for (k, now) in [0u64, 1, 3, 5, 10, 19, 23, 30].into_iter().map(|s| (s, start + Duration::from_secs(s))) {
+            let applies = k >= 3;
+            deadline = idle_deadline(applies.then_some(limit).flatten(), deadline, now);
+            assert_eq!(deadline, applies.then(|| start + Duration::from_secs(23)), "woken at {k} s");
+        }
+        let d = deadline.unwrap();
+        assert_eq!(poll_timeout(Some(d), start + Duration::from_secs(19)), 4_000, "the time left, not the whole limit again");
+        assert_eq!(poll_timeout(Some(d), start + Duration::from_secs(23)), 0);
+        assert_eq!(poll_timeout(Some(d), start + Duration::from_secs(40)), 0, "past it: no waiting");
+        assert_eq!(poll_timeout(None, start), -1);
+        // A limit that no longer applies takes the deadline away.
+        assert_eq!(idle_deadline(None, Some(d), start), None);
+    }
+}
+

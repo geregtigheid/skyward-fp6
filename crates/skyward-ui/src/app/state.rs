@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// How the date and time are known: not at all, from Android's own time,
+/// or as the user set them at `set`, carried on by the phone's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clock {
+    /// Not yet told: the recovery tells as it starts, before any page shows.
+    NotTold,
+    Unknown,
+    Android,
+    ByHand { set: i64 },
+}
+
 /// Choices the pages show and the user changes, and where installing
 /// stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +82,9 @@ pub struct State {
     /// it could not.
     pub mounts: Result<Vec<MountRow>, String>,
     pub mount_failure: Option<MountFailure>,
+    /// Which removable place could not be ejected, and why, the last time
+    /// the mount page asked.
+    pub eject_failure: Option<(Place, String)>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
     pub backup: [bool; 5],
     /// Where a backup goes.
@@ -84,6 +98,32 @@ pub struct State {
     pub restore: Option<(BackupEntry, [bool; 5])>,
     /// Backing up or restoring under way, or how it last ended.
     pub backup_job: Option<BackupJob>,
+    /// A restore that did not end, which keeps the phone in the recovery.
+    pub unfinished: Option<Unfinished>,
+    /// What may be wrong with what a card or a USB drive holds, in the
+    /// order it happened (dev8.3).
+    pub storage_warnings: Vec<StorageWarning>,
+    /// The partitions of the baseband and EFS a backup keeps and a restore
+    /// never writes back.
+    pub never_restored: Vec<String>,
+    /// How the date and time are known, if they are.
+    pub clock: Clock,
+    /// Which of [`ADVANCED_WIPES`] the Advanced wipe page has ticked.
+    pub advanced_wipe: [bool; 3],
+    /// Restoring the Advanced way: the parts named by what they hold, and
+    /// internal storage merged or mirrored.
+    pub advanced_restore: bool,
+    /// Internal storage mirrored, rather than merged, in an Advanced restore.
+    pub media_mirror: bool,
+    /// The date and time typed on the date and time page.
+    pub time_text: String,
+    /// Its log is shown.
+    pub unfinished_log: bool,
+    /// Starting the system all the same is asked, for a swipe to confirm.
+    pub asking_start: bool,
+    /// The backup and parts a restore again is for, once the backups are
+    /// found.
+    pub retry: Option<(Place, String, [bool; 5])>,
     /// Which logs to export: the recovery's, the kernel's.
     pub logs: [bool; 2],
     /// Where the logs go: 0 for the temporary folder, 1 for internal
@@ -131,6 +171,12 @@ pub struct State {
     /// of the drive.
     pub usb_drive: Option<UsbDrive>,
     pub drive: Folder,
+    /// Whether the phone has a card slot, as its own table tells; the card
+    /// in it, as the runtime last found it, and the folder of it a file to
+    /// install is chosen in.
+    pub card_slot: bool,
+    pub sd_card: Option<UsbDrive>,
+    pub card: Folder,
     /// The entry the file page describes.
     pub file: Option<FileRow>,
     pub fastboot: Fastboot,
@@ -227,6 +273,7 @@ impl Default for State {
             reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
+            eject_failure: None,
             backup: [true, true, false, false, true],
             backup_to: Place::Storage,
             compress: false,
@@ -234,6 +281,17 @@ impl Default for State {
             backups: Vec::new(),
             restore: None,
             backup_job: None,
+            unfinished: None,
+            storage_warnings: Vec::new(),
+            never_restored: Vec::new(),
+            clock: Clock::NotTold,
+            advanced_wipe: [false; 3],
+            advanced_restore: false,
+            media_mirror: false,
+            time_text: String::new(),
+            unfinished_log: false,
+            asking_start: false,
+            retry: None,
             logs: [true, true],
             logs_to: 0,
             boot_slots: None,
@@ -252,6 +310,9 @@ impl Default for State {
             storage: Folder::new(""),
             usb_drive: None,
             drive: Folder::new(""),
+            card_slot: false,
+            sd_card: None,
+            card: Folder::new(""),
             file: None,
             fastboot: Fastboot { running: false, link: UsbLink::Unplugged },
             erase: Erase::default(),
@@ -301,6 +362,7 @@ impl State {
             Screen::Files => &self.files,
             Screen::Choose(Place::Storage) => &self.storage,
             Screen::Choose(Place::UsbDrive) => &self.drive,
+            Screen::Choose(Place::SdCard) => &self.card,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
@@ -310,16 +372,18 @@ impl State {
             Screen::Files => &mut self.files,
             Screen::Choose(Place::Storage) => &mut self.storage,
             Screen::Choose(Place::UsbDrive) => &mut self.drive,
+            Screen::Choose(Place::SdCard) => &mut self.card,
             other => unreachable!("{other:?} lists no folder"),
         }
     }
 
     /// Whether the files of `place` can be read: internal storage once it
-    /// is open, a USB drive once the runtime shows it.
+    /// is open, a USB drive or a card once the runtime shows it.
     pub fn place_open(&self, place: Place) -> bool {
         match place {
             Place::Storage => self.data.storage_open(),
             Place::UsbDrive => self.usb_drive == Some(UsbDrive::Shown),
+            Place::SdCard => self.sd_card == Some(UsbDrive::Shown),
         }
     }
 
@@ -360,7 +424,7 @@ impl State {
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
             Screen::Wlan => self.wlan.is_some(),
-            Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
+            Screen::SkywardUpdate => crate::SELF_UPDATE && self.wlan.is_some() && self.recovery_partitions,
             Screen::Systems => self.dual_boot,
             _ => true,
         }

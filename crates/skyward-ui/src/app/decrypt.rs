@@ -85,6 +85,18 @@ impl App {
         self.report(&why, now);
     }
 
+    /// The data partition was left mounted by a recovery that ran before
+    /// this one, and stopped: it is opened on as far as it opens with
+    /// nothing a user knows, without the decrypt page being visited. The
+    /// runtime counts open each user whose key the kernel still holds and
+    /// asks for the rest as ever. Being opened already, it is left be.
+    pub fn data_left_open(&mut self) -> Vec<Effect> {
+        match self.state.data {
+            Data::Closed => self.open_data(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Open the data partition, the decrypt page saying so meanwhile.
     pub(super) fn open_data(&mut self) -> Vec<Effect> {
         self.state.data = Data::Opening;
@@ -171,6 +183,35 @@ mod tests {
         assert!(tap(&mut app, &f, &i, Action::Open(Screen::Decrypt)).is_empty(), "open already, it is not opened again");
         let mut first = App::new(Screen::Decrypt, W, H, PPD);
         assert_eq!(first.arrive(), vec![Effect::OpenData], "a recovery that starts on the page opens it as well");
+    }
+
+    // On the FP6 a recovery that stopped and started again asked for the
+    // owner's PIN anew, though their files still read: the partition left
+    // mounted is opened on from the home page, and the runtime counts the
+    // users whose keys the kernel holds as open.
+    #[test]
+    fn a_partition_left_mounted_by_the_recovery_before_is_opened_on_from_the_home_page() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        assert!(app.arrive().is_empty());
+        assert_eq!(app.data_left_open(), vec![Effect::OpenData]);
+        assert_eq!((app.screen(), &app.state.data), (Screen::Home, &Data::Opening), "the home page stays, the partition being opened");
+        assert!(app.data_left_open().is_empty(), "being opened, it is not opened twice");
+        // The kernel held the owner's key: nothing is asked.
+        app.data_waiting(None);
+        assert_eq!(app.state.data, Data::Open);
+        assert!(app.data_left_open().is_empty(), "open, it is left be");
+        assert!(tap(&mut app, &f, &i, Action::Open(Screen::Decrypt)).is_empty(), "the decrypt page opens nothing more");
+        // It did not hold it: the owner is asked as ever.
+        let mut again = App::new(Screen::Home, W, H, PPD);
+        again.data_left_open();
+        again.data_waiting(Some((0, Keys::Digits)));
+        assert_eq!(again.state.data, Data::Locked { user: 0, keys: Keys::Digits, checking: false });
+        // A recovery that starts on the decrypt page opens it from there,
+        // and only once.
+        let mut first = App::new(Screen::Decrypt, W, H, PPD);
+        assert_eq!(first.arrive(), vec![Effect::OpenData]);
+        assert!(first.data_left_open().is_empty());
     }
 
     #[test]

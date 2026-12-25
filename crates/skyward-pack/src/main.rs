@@ -6,8 +6,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod usb_rules;
 mod avb;
 mod described;
+mod factory;
+mod sepolicy;
 
 use skyward_bootimg::{BootImage, Ramdisk};
 
@@ -76,7 +80,8 @@ enum Cmd {
     /// SHA-256 of the recovery partition in that package. Given somewhere
     /// to write it, also take that partition out of the package on its
     /// server, reading only what the partition takes, and write it there
-    /// once its SHA-256 is that one.
+    /// once its SHA-256 is that one. The package is a full update package,
+    /// or a factory package that keeps the partitions' images as files.
     Stock {
         /// The device configuration, devices/<codename>.toml.
         #[arg(long)]
@@ -135,7 +140,7 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            skyward_config::DeviceConfig::load(&config)?;
+            let cfg = skyward_config::DeviceConfig::load(&config)?;
             rd.replace(paths::RECOVERY, read(&binary)?)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
@@ -144,6 +149,8 @@ fn main() -> Result<()> {
             for command in paths::COMMANDS {
                 rd.link(command, recovery)?;
             }
+            // blkid among them runs the stock toybox's.
+            ensure!(rd.find(paths::TOYBOX).is_some(), "the stock recovery carries no {}, which blkid runs", paths::TOYBOX);
             rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
             rd.add(paths::CONFIG, 0o644, read(&config)?)?;
             rd.add(paths::FONT, 0o644, read(&font)?)?;
@@ -160,17 +167,40 @@ fn main() -> Result<()> {
             // 0; init lets a later line of a property file override an earlier
             // one. update_engine refuses a package built before the recovery
             // itself unless both of the last two are set; the recovery checks
-            // packages against the installed system instead.
+            // packages against the installed system instead. File transfer's
+            // rule starts adbd beside MTP once sys.usb.config_disable is 0,
+            // which some stock recoveries never set: without it adbd stays
+            // stopped and the port offers nothing.
             let stock_props = &rd
                 .find(paths::PROP_DEFAULT)
                 .with_context(|| format!("{} is not in the ramdisk", paths::PROP_DEFAULT))?
                 .data;
             let mut props = without(stock_props, &BUILD_VERSION);
             props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
+            props.extend_from_slice(b"sys.usb.config_disable=0\n");
             rd.replace(paths::PROP_DEFAULT, props)?;
+            // Skyward runs the phone's own programs in the recovery's domain;
+            // a stock policy that is enforced and leaves that domain none of
+            // it has the domains the configuration names made permissive.
+            if !cfg.selinux.permissive.is_empty() {
+                let stock_policy = &rd.find(paths::SEPOLICY).with_context(|| format!("{} is not in the ramdisk", paths::SEPOLICY))?.data;
+                let (policy, made) = sepolicy::permissive(stock_policy, &cfg.selinux.permissive)?;
+                // Read back, so that a policy written wrong stops the build here
+                // rather than the phone's init.
+                let now = sepolicy::permissive_types(&policy)?;
+                ensure!(made.iter().all(|t| now.contains(t)), "{} reads back without the types made permissive", paths::SEPOLICY);
+                println!("made {} types permissive in {}, {} in all", made.len(), paths::SEPOLICY, now.len());
+                rd.replace(paths::SEPOLICY, policy)?;
+            }
             img.ramdisk = rd.encode()?;
             let bytes = img.to_bytes()?;
-            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes))?)
+            // The phone's bootloader checks the recovery partition's footer
+            // even when it starts the system, and holds its rollback index
+            // against the one it keeps for the partition: the footer keeps
+            // the stock image's, so that only its signature is found wanting,
+            // which an unlocked bootloader lets pass.
+            let rollback = avb::rollback_index(&std::fs::read(&stock).with_context(|| format!("read {}", stock.display()))?)?;
+            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), rollback)?)
         }
         Cmd::Stock { config, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
@@ -199,7 +229,19 @@ fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> 
     std::fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
     // Taken out beside where it goes, so it is moved there whole.
     let work = tempfile::Builder::new().prefix(".stock").tempdir_in(parent).with_context(|| format!("make a folder in {}", parent.display()))?;
-    let payload = unpayload::Payload::open_url(&stock.package).with_context(|| format!("open {}", stock.package))?;
+    let payload = match unpayload::Payload::open_url(&stock.package) {
+        Ok(payload) => payload,
+        // A factory package, as Fairphone publishes, keeps the partitions'
+        // images as files rather than in an update payload.
+        Err(unpayload::Error::NotPayload(why)) => {
+            println!("{} holds no update payload ({why}); reading it as a factory package", stock.package);
+            let (image, size) = factory::take_recovery(&stock.package, &stock.recovery, work.path())?;
+            std::fs::rename(&image, out).with_context(|| format!("move {} to {}", image.display(), out.display()))?;
+            println!("wrote {} ({size} bytes), its SHA-256 the one the configuration names", out.display());
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("open {}", stock.package))),
+    };
     let options = unpayload::ExtractOptions { output_dir: work.path().to_path_buf(), partitions: vec![RECOVERY.into()], ..Default::default() };
     let report = |event: unpayload::Event<'_>| match event {
         unpayload::Event::Started { partitions } => {

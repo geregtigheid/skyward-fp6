@@ -13,7 +13,7 @@ use skyward_ui::app::{
     Action, Adding, App, Asked, BackupAt, BackupEnd, BackupEntry, BackupJob, BackupRefusal, Choice, Clip, Damage, Data, DownloadEnd,
     DownloadJob, EraseStop, Field, FileKind, FileOp, FileRow, FileTask, FsAction, FsRow, Have, Held, Install, ItemEnd, JobEnd, Key, Keys,
     MountFailure, MountRow, Part, PartKind, PartStop, Pick, Place, Region, Screen, SkywardEnd, SkywardJob, SkywardStage, Source, State,
-    SystemChoice, SystemsWork, TermEnd, Touch, UsbDrive, UsbLink, SCREEN_OFF, listed,
+    SystemChoice, SystemsWork, TermEnd, Touch, Unfinished, UnfinishedMedia, UsbDrive, UsbLink, SCREEN_OFF, listed, FileQuestion,
 };
 use skyward_ui::canvas::Drawn;
 use skyward_ui::widgets::{self, Bar, Bolt, Cap, Layer};
@@ -352,9 +352,47 @@ fn main() -> Result<()> {
         println!("wrote {}", path.display());
     }
 
+    // dev8.1: a USB drive plugged in beside the card, each ejected from the
+    // mount page, the drive not ejected and why.
+    {
+        let mut app = opened(Screen::Mount, w, h, ppd);
+        app.state.card_slot = true;
+        app.set_mounts(Ok(sample_mounts(&[])));
+        app.set_sd_card(Some(UsbDrive::Shown));
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        app.ejected(Place::UsbDrive, Err("the file manager writes to the USB drive".into()), 0);
+        app.tick(10_000);
+        let path = out.join("805-mount-usb-light-not-ejected.png");
+        write_png(&path, &whole_page(&mut app, &fonts, &info))?;
+        println!("wrote {}", path.display());
+    }
+
+    // dev8: the card in the slot on the mount page, to be ejected before it
+    // is taken out; ejected; and not ejected, with why.
+    let cards: [(&str, bool, Option<UsbDrive>, Option<&str>); 4] = [
+        ("801-mount-card-light", false, Some(UsbDrive::Shown), None),
+        ("802-mount-card-dark", true, Some(UsbDrive::Shown), None),
+        ("803-mount-card-light-not-ejected", false, Some(UsbDrive::Shown), Some("the file manager writes to the card")),
+        ("804-mount-card-dark-ejected", true, Some(UsbDrive::Ejected), None),
+    ];
+    for (name, dark, card, failure) in cards {
+        let mut app = opened(Screen::Mount, w, h, ppd);
+        app.state.dark = dark;
+        app.state.card_slot = true;
+        app.set_mounts(Ok(sample_mounts(&[])));
+        app.set_sd_card(card);
+        if let Some(why) = failure {
+            app.ejected(Place::SdCard, Err(why.into()), 0);
+            app.tick(10_000);
+        }
+        let path = out.join(format!("{name}.png"));
+        write_png(&path, &whole_page(&mut app, &fonts, &info))?;
+        println!("wrote {}", path.display());
+    }
+
     // The pages the remaining features open, each with what it would show.
     let made = |place, made, size, parts, system: &str| {
-        let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B) };
+        let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), check_failed: None, notes: Vec::new() };
         BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     };
     let backups = vec![
@@ -393,9 +431,31 @@ fn main() -> Result<()> {
         .to_vec()
     };
     let job = |restore, plan: Vec<(String, u64)>, at, outcome| {
-        Some(BackupJob { restore, place: Place::Storage, checks: true, plan, at, outcome, stopping: false })
+        Some(BackupJob { restore, place: Place::Storage, checks: true, plan, at, outcome, stopping: false, again: None, question: None, mirror: None })
     };
     let reset_asked = || Asked { reason: Some("factroy_reset(1217)".into()), ..Asked::default() };
+    let unfinished = |failed: Option<&str>| Unfinished {
+        place: Place::SdCard,
+        name: "19700103-092340".into(),
+        folder: "/mnt/microsd/Skyward/backups/19700103-092340".into(),
+        names: vec!["data".into()],
+        parts: [false, false, true, false, false],
+        failed: failed.map(str::to_string),
+        partial: false,
+        attempts: 2,
+        log: Some("restore of data from /mnt/microsd/Skyward/backups/19700103-092340\nwriting data\nfailed: restore the data partition's files: ...\nattempt 2; the phone starts in the recovery until a restore of the same parts ends".into()),
+        media: UnfinishedMedia::None,
+    };
+    // A restore of the data partition and internal storage not ended, as the
+    // note says internal storage was being restored.
+    let unfinished_media = |media: UnfinishedMedia| Unfinished {
+        names: vec!["data".into(), "media".into()],
+        parts: [false, false, true, true, false],
+        failed: Some("2 entries were left out as the user chose, the first /data/media/0/DCIM/Camera/IMG_0001.jpg: restore it: make it: Permission denied (os error 13)".into()),
+        partial: true,
+        media,
+        ..unfinished(None)
+    };
     let in_download = |app: &mut App, name: &str| {
         app.set_files("/sdcard/Download".into(), Ok(sample_download()), LISTED);
         app.state.file = sample_download().into_iter().find(|e| e.name == name);
@@ -437,7 +497,7 @@ fn main() -> Result<()> {
     let adding = |app: &mut App, name: &str, security: Security, field: Field, choosing: bool| {
         app.state.adding = Some(Adding { name: name.into(), security, field, choosing });
     };
-    let pages: [PageShot; 185] = [
+    let pages: [PageShot; 213] = [
         ("11-install-light-locked", Screen::Install, false, &|app| {
             app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: false };
         }),
@@ -560,7 +620,17 @@ fn main() -> Result<()> {
             app.state.backup_job = job(false, plan(), Some(BackupAt { item: 11, done: 300_000_000, of: 1_420_455_936, checking: true }), None)
         }),
         ("103-backup-job-light-saved", Screen::BackupJob, false, &|app| {
-            app.state.backup_job = job(false, plan(), None, Some(BackupEnd::Saved("20261021-200110".into())))
+            app.state.backup_job = job(false, plan(), None, Some(BackupEnd::Saved { name: "20261021-200110".into(), failed_check: None, notes: Vec::new() }))
+        }),
+        ("103-backup-job-light-check-failed", Screen::BackupJob, false, &|app| {
+            let failed = "check data: read what the archive holds of app-ephemeral: malformed pax extension";
+            let at = Some(BackupAt { item: 14, done: 300_000_000, of: 2_554_781_184, checking: true });
+            app.state.backup_job = job(false, plan(), at, Some(BackupEnd::Saved { name: "19700103-092340".into(), failed_check: Some(failed.into()), notes: Vec::new() }));
+            app.state.asking_delete = true;
+        }),
+        ("103-backup-job-dark-persist-note", Screen::BackupJob, true, &|app| {
+            let note = "persist was read while mounted at /odm/persist without being frozen (Operation not supported): what it holds may not be all of a piece";
+            app.state.backup_job = job(false, plan(), None, Some(BackupEnd::Saved { name: "20261021-200110".into(), failed_check: None, notes: vec![note.into()] }))
         }),
         ("104-backup-job-light-room", Screen::BackupJob, false, &|app| {
             let room = BackupRefusal::Room { needed: 52_400_000_000, free: 31_200_000_000 };
@@ -574,7 +644,118 @@ fn main() -> Result<()> {
         }),
         ("107-restore-job-light-done", Screen::BackupJob, false, &|app| {
             let unmade = vec!["/data/user/10".into(), "/data/user_de/10".into(), "/data/misc_ce/10".into()];
-            app.state.backup_job = job(true, plan(), None, Some(BackupEnd::Restored { unmade }))
+            app.state.backup_job = job(true, plan(), None, Some(BackupEnd::Restored { unmade, verity_lost: 0, verity_some: Vec::new(), left: 0, left_some: Vec::new(), media: None }))
+        }),
+        ("107-restore-job-light-verity", Screen::BackupJob, false, &|app| {
+            let some = vec!["/data/system/packages.xml (turn its fs-verity check on: Operation not supported (os error 95))".into()];
+            app.state.backup_job =
+                job(true, vec![("data".into(), 2_554_781_184)], None, Some(BackupEnd::Restored { unmade: Vec::new(), verity_lost: 64, verity_some: some, left: 0, left_some: Vec::new(), media: None }))
+        }),
+        ("107-restore-job-light-question", Screen::BackupJob, false, &|app| {
+            let at = Some(BackupAt { item: 0, done: 1_200_000_000, of: 2_554_781_184, checking: false });
+            app.state.backup_job = job(true, vec![("data".into(), 2_554_781_184)], at, None);
+            app.state.backup_job.as_mut().unwrap().question = Some(FileQuestion {
+                path: "/data/data/com.example/files/notes.db".into(),
+                folder: false,
+                why: "restore /data/data/com.example/files/notes.db: give it its attribute security.selinux: Permission denied (os error 13)".into(),
+                similar: "give it its attribute security.selinux: Permission denied (os error 13)".into(),
+                changed: false,
+            });
+        }),
+        ("107-restore-job-dark-question-folder-changed", Screen::BackupJob, true, &|app| {
+            let at = Some(BackupAt { item: 0, done: 1_200_000_000, of: 2_554_781_184, checking: false });
+            app.state.backup_job = job(true, vec![("data".into(), 2_554_781_184)], at, None);
+            app.state.backup_job.as_mut().unwrap().question = Some(FileQuestion {
+                path: "/data/user/0/com.example".into(),
+                folder: true,
+                why: "restore /data/user/0/com.example: give it its owner: Operation not permitted (os error 1)".into(),
+                similar: "give it its owner: Operation not permitted (os error 1)".into(),
+                changed: true,
+            });
+        }),
+        ("107-restore-job-light-partial", Screen::BackupJob, false, &|app| {
+            let left_some = vec![
+                "/data/data/com.example/files/notes.db: restore /data/data/com.example/files/notes.db: give it its attribute security.selinux: Permission denied (os error 13)".into(),
+                "/data/user/0/com.example: restore /data/user/0/com.example: give it its owner: Operation not permitted (os error 1)".into(),
+            ];
+            app.state.backup_job = job(true, vec![("data".into(), 2_554_781_184)], None, Some(BackupEnd::Restored { unmade: Vec::new(), verity_lost: 0, verity_some: Vec::new(), left: 9, left_some, media: None }));
+        }),
+        ("111-restore-unfinished-light", Screen::RestoreUnfinished, false, &|app| {
+            app.set_unfinished(Some(unfinished(None)), true);
+        }),
+        ("111-restore-unfinished-dark-error", Screen::RestoreUnfinished, true, &|app| {
+            app.set_unfinished(Some(unfinished(Some("restore the data partition's files: restore /data/system/packages.xml: give it its attribute security.selinux: Permission denied (os error 13)"))), true);
+            app.state.unfinished_log = true;
+            app.state.asking_start = true;
+        }),
+        ("760-restore-light-advanced", Screen::Restore, false, &|app| {
+            app.state.advanced_restore = true;
+            app.set_backups(backups.clone());
+        }),
+        ("761-restore-backup-light-advanced-mirror", Screen::RestoreBackup, false, &|app| {
+            app.state.advanced_restore = true;
+            app.state.media_mirror = true;
+            app.state.restore = Some((backups[0].clone(), [false, false, true, true, false]));
+        }),
+        // dev7.1: every part the Classic way offers, System among them, and
+        // how internal storage is restored right under it.
+        ("767-restore-backup-light-advanced-mirror-system", Screen::RestoreBackup, false, &|app| {
+            app.state.advanced_restore = true;
+            app.state.media_mirror = true;
+            app.state.restore = Some((backups[0].clone(), [true, true, true, true, true]));
+        }),
+        ("768-restore-backup-dark-advanced-mirror-system", Screen::RestoreBackup, true, &|app| {
+            app.state.advanced_restore = true;
+            app.state.media_mirror = true;
+            app.state.restore = Some((backups[0].clone(), [false, true, true, true, true]));
+        }),
+        ("769-restore-backup-light-advanced-no-media", Screen::RestoreBackup, false, &|app| {
+            app.state.advanced_restore = true;
+            app.state.media_mirror = false;
+            app.state.restore = Some((backups[0].clone(), [false, true, true, false, true]));
+        }),
+        ("770-restore-unfinished-light-mirror", Screen::RestoreUnfinished, false, &|app| {
+            app.set_unfinished(Some(unfinished_media(UnfinishedMedia::Mirror)), true);
+        }),
+        ("771-restore-unfinished-dark-mirror", Screen::RestoreUnfinished, true, &|app| {
+            app.set_unfinished(Some(unfinished_media(UnfinishedMedia::Mirror)), true);
+        }),
+        ("772-restore-unfinished-light-unknown", Screen::RestoreUnfinished, false, &|app| {
+            app.set_unfinished(Some(unfinished_media(UnfinishedMedia::Unknown)), true);
+        }),
+        ("773-restore-done-light-merged-again", Screen::BackupJob, false, &|app| {
+            app.state.backup_job = job(
+                true,
+                vec![("data".into(), 2_554_781_184), ("media".into(), 9_400_000_000)],
+                None,
+                Some(BackupEnd::Restored { unmade: Vec::new(), verity_lost: 0, verity_some: Vec::new(), left: 0, left_some: Vec::new(), media: Some((false, 0)) }),
+            );
+        }),
+        ("774-restore-done-dark-mirrored", Screen::BackupJob, true, &|app| {
+            app.state.backup_job = job(
+                true,
+                vec![("data".into(), 2_554_781_184), ("media".into(), 9_400_000_000)],
+                None,
+                Some(BackupEnd::Restored { unmade: Vec::new(), verity_lost: 0, verity_some: Vec::new(), left: 0, left_some: Vec::new(), media: Some((true, 1_284)) }),
+            );
+        }),
+        ("762-restore-backup-dark-advanced-merge", Screen::RestoreBackup, true, &|app| {
+            app.state.advanced_restore = true;
+            app.state.restore = Some((backups[0].clone(), [false, false, true, true, true]));
+        }),
+        ("763-restore-job-light-mirror-ask", Screen::BackupJob, false, &|app| {
+            app.state.backup_job = job(true, vec![("media".into(), 9_400_000_000)], None, None);
+            app.state.backup_job.as_mut().unwrap().mirror = Some(mirror_ask(1_284, 3_221_225_472, Ok(())));
+        }),
+        // dev8.1: a few to go, listed whole, and the list not saved.
+        ("806-restore-job-dark-mirror-ask-few", Screen::BackupJob, true, &|app| {
+            app.state.backup_job = job(true, vec![("media".into(), 9_400_000_000)], None, None);
+            app.state.backup_job.as_mut().unwrap().mirror = Some(mirror_ask(4, 59_624, Err("write /skyward/run/mirror-preview.txt: No space left on device (os error 28)")));
+        }),
+        ("114-restore-backup-light-check-failed", Screen::RestoreBackup, false, &|app| {
+            let mut failed = backups[0].clone();
+            failed.held.as_mut().unwrap().check_failed = Some("check data: read what the archive holds of app-ephemeral: malformed pax extension".into());
+            app.state.restore = Some((failed, [false, false, true, false, false]));
         }),
         ("108-restore-job-light-failed", Screen::BackupJob, false, &|app| {
             let at = Some(BackupAt { item: 8, done: 400_000_000, of: 1_405_968_384, checking: false });
@@ -784,11 +965,11 @@ fn main() -> Result<()> {
         }),
         ("179-file-info-dark-image", Screen::FileInfo, true, &|app| in_download(app, "skyward-recovery-ishtar.img")),
         ("180-install-opened-light-checking", Screen::Installing, false, &|app| {
-            app.state.source = Source::Opened { drive: false };
+            app.state.source = Source::Opened { on: Place::Storage };
             app.state.install = Install::Checking { size: 7_014_220_000, stage: None };
         }),
         ("181-install-opened-dark-usb", Screen::Installing, true, &|app| {
-            app.state.source = Source::Opened { drive: true };
+            app.state.source = Source::Opened { on: Place::UsbDrive };
             app.state.install = Install::Checking { size: 104_857_600, stage: None };
         }),
         ("143-update-light-offline", Screen::Update, false, &|app| {
@@ -974,6 +1155,22 @@ fn main() -> Result<()> {
                 0,
             );
         }),
+        ("775-wipe-modes-light", Screen::WipeModes, false, &|_| {}),
+        ("776-wipe-modes-dark", Screen::WipeModes, true, &|_| {}),
+        ("777-wipe-advanced-light-confirm", Screen::AdvancedWipe, false, &|app| {
+            app.state.advanced_wipe = [false, true, true];
+            app.state.confirm = 0.45;
+        }),
+        ("764-wipe-advanced-light", Screen::AdvancedWipe, false, &|app| {
+            app.state.advanced_wipe = [true, false, true];
+        }),
+        ("765-wipe-advanced-dark-media", Screen::AdvancedWipe, true, &|app| {
+            app.state.advanced_wipe = [false, true, false];
+        }),
+        ("766-erase-light-data-kept", Screen::Erase, false, &|app| {
+            app.erase_started(false, false, vec![Part::AppData, Part::MediaKept, Part::DataKeepingKeys]);
+            app.erase_ended(Ok(()), 0);
+        }),
         ("72-erase-light-no-cache", Screen::Erase, false, &|app| {
             app.erase_started(false, true, Vec::new());
             app.erase_ended(Err(EraseStop::NoCache), 0);
@@ -1067,7 +1264,25 @@ fn main() -> Result<()> {
     }
 
     // The panel mid-gesture, to set beside recordings of the same moves.
-    let moments: [Moment; 27] = [
+    let moments: [Moment; 31] = [
+        // dev8.2: the power key's hints and a card's warning, as they show.
+        ("807-power-hint-light", Screen::Home, false, &|app, _| {
+            app.report_long(fmt::power_hint(app.state.lang, fmt::PowerHint::Hold), 0);
+            500
+        }),
+        ("808-power-hint-choose-dark", Screen::Home, true, &|app, _| {
+            app.report_long(fmt::power_hint(app.state.lang, fmt::PowerHint::Choose), 0);
+            500
+        }),
+        ("809-power-hint-swipe-light", Screen::Reboot, false, &|app, _| {
+            app.report_long(fmt::power_hint(app.state.lang, fmt::PowerHint::Swipe), 0);
+            500
+        }),
+        ("810-card-write-out-failed-dark", Screen::Home, true, &|app, _| {
+            let l = app.state.lang;
+            app.report_long(&fmt::rest_failed(l, Place::SdCard, true, "write out what was written: Input/output error (os error 5)"), 0);
+            500
+        }),
         ("08-about-light", Screen::About, false, &|_, _| 2000),
         ("08-about-dark", Screen::About, true, &|_, _| 2000),
         ("08-about-light-later", Screen::About, false, &|_, _| 9000),
@@ -1616,6 +1831,8 @@ fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
             voltage: Some(4_442_000),
             // The recovery has no fast charging handshake with the charger.
             quick: false,
+            input: None,
+            power: None,
             plugged: true,
         }),
         slot: Some(Slot::B),
@@ -1712,3 +1929,32 @@ fn write_png(path: &Path, canvas: &Canvas) -> Result<()> {
 /// How far, in pixels, a text's box may reach past the screen's edge or
 /// into another's before the preview says so.
 const EDGE: f32 = 1.0;
+
+/// What mirroring asks about, for the pages that show it (dev8.1): as many
+/// entries as `entries`, the first listed, and the whole list saved or why
+/// not.
+fn mirror_ask(entries: u64, bytes: u64, saved: Result<(), &str>) -> skyward_ui::app::MirrorAsk {
+    use skyward_ui::app::{MirrorEntry, MirrorKind, MIRROR_SHOWN};
+    let names = [
+        ("0/DCIM/Camera/IMG_20261130_101512.jpg", MirrorKind::File, 3_812_455),
+        ("0/DCIM/Camera/IMG_20261130_101530.jpg", MirrorKind::File, 3_655_012),
+        ("0/Download/old installer.apk", MirrorKind::File, 48_211_003),
+        ("0/Download/Отчёт за ноябрь.pdf", MirrorKind::File, 812_044),
+        ("0/Music/Новая папка", MirrorKind::Folder, 0),
+        ("0/Pictures/Screenshots", MirrorKind::Folder, 0),
+        ("0/Pictures/Screenshots/Screenshot_20261201-0912.png", MirrorKind::File, 402_113),
+        ("0/SkywardTest/extra.bin", MirrorKind::File, 21),
+        ("0/SkywardTest/latest", MirrorKind::Link, 0),
+        ("0/写真/旅行 2026/IMG_0042.HEIC", MirrorKind::File, 2_114_087),
+    ];
+    let first = (0..(entries as usize).min(MIRROR_SHOWN))
+        .map(|k| {
+            let (path, kind, bytes) = names[k % names.len()];
+            let path = if k < names.len() { path.to_string() } else { format!("0/Documents/notes {k:02}.txt") };
+            let kind = if k < names.len() { kind } else { MirrorKind::File };
+            MirrorEntry { path, kind, bytes: if kind == MirrorKind::File { bytes } else { 0 } }
+        })
+        .collect();
+    let list = saved.map(|()| "/skyward/run/mirror-preview.txt".to_string()).map_err(str::to_string);
+    skyward_ui::app::MirrorAsk { entries, bytes, first, list, earlier: None }
+}

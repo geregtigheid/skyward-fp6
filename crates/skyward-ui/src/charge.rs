@@ -12,7 +12,7 @@ use crate::lang::Lang;
 use crate::motion;
 use crate::sprite::Sprite;
 use crate::theme::Metrics;
-use skyward_info::{Battery, Charge};
+use skyward_info::Battery;
 
 /// The tide's colours: a deep navy where its light is faint, an electric
 /// blue where it glows.
@@ -51,18 +51,16 @@ const BLACK: Rgba = Rgba::rgb(0, 0, 0);
 const INK: Rgba = Rgba::rgb(255, 255, 255);
 const LINE_INK: Rgba = Rgba { r: 255, g: 255, b: 255, a: 160 };
 
-/// What the charger does to the battery, in the language.
-fn doing(l: Lang, b: &Battery) -> &'static str {
-    match b.charge {
-        Charge::Charging if b.quick => l.pick(crate::texts::battery::CHARGING_QUICKLY),
-        other => fmt::charge(l, other),
-    }
+/// What the charger does to the battery, in the language, with the power
+/// it feeds in where measured.
+fn doing(l: Lang, b: &Battery) -> String {
+    fmt::charging(l, b)
 }
 
 /// The level and what the charger does, drawn once for as long as they
 /// hold.
 pub struct Art {
-    shows: (u8, &'static str),
+    shows: (u8, String),
     digits: Sprite,
     percent: Sprite,
     line: Sprite,
@@ -90,17 +88,17 @@ impl Art {
         let percent = Sprite::capture(px - pad, top, (pw + 2.0 * pad) as u32, box_h, |c, ox, oy| {
             c.text(&face, "%", px + ox, baseline + oy, ppx, INK, None);
         });
-        let lw = probe.text_width(&f.body, line, lpx);
+        let lw = probe.text_width(&f.body, &line, lpx);
         let (lx, cy) = ((w - lw) / 2.0, baseline + m.dp(LINE_GAP_DP) + lpx / 2.0);
         let line_art = Sprite::capture(lx - pad, cy - lpx, (lw + 2.0 * pad) as u32, (lpx * 2.0) as u32, |c, ox, oy| {
-            c.text_vc(&f.body, line, lx + ox, cy + oy, lpx, INK, None);
+            c.text_vc(&f.body, &line, lx + ox, cy + oy, lpx, INK, None);
         });
         Ok(Art { shows: (b.level, line), digits: digits_art, percent, line: line_art })
     }
 
     /// Whether the art shows `b` as it stands, in `l`.
     pub fn shows(&self, l: Lang, b: &Battery) -> bool {
-        self.shows == (b.level, doing(l, b))
+        self.shows.0 == b.level && self.shows.1 == doing(l, b)
     }
 }
 

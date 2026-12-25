@@ -6,7 +6,7 @@
 use crate::adb::Link;
 use anyhow::{bail, ensure, Context, Result};
 use skyward_sys::set_prop;
-use skyward_sys::usb::{resting, set};
+use skyward_sys::usb::{rest, set};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
@@ -416,7 +416,7 @@ impl Usb {
     pub fn open(shared: Arc<Shared>) -> Result<(Usb, Endpoints)> {
         set("none", SWITCH)?;
         Usb::take(shared).or_else(|e| {
-            set(resting(), SWITCH).with_context(|| format!("after {e:#}"))?;
+            rest(SWITCH).with_context(|| format!("after {e:#}"))?;
             Err(e)
         })
     }
@@ -461,7 +461,7 @@ impl Usb {
         drop(endpoints);
         let answered = self.stop_control();
         drop(self);
-        set(resting(), SWITCH)?;
+        rest(SWITCH)?;
         answered
     }
 

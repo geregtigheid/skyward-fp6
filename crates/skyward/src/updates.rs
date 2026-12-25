@@ -87,6 +87,10 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(task: Task, servers: Servers) -> Result<Worker> {
+        anyhow::ensure!(
+            skyward_ui::SELF_UPDATE || !matches!(task, Task::CheckSkyward { .. } | Task::UpdateSkyward { .. }),
+            "Skyward's own updates are not in this build"
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let agent: Arc<Mutex<Option<ureq::Agent>>> = Arc::new(Mutex::new(None));
         let (stopping, using) = (stop.clone(), agent.clone());

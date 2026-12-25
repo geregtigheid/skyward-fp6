@@ -27,6 +27,8 @@ use skyward_sys::control::{Control, Request};
 use skyward_sys::Power;
 use skyward_files::Ownership;
 use skyward_block::usb::{self, Drive};
+use skyward_block::writers::{Lease, Writers};
+use skyward_mtp::Slot;
 use skyward_net::download::{self, Failure};
 use skyward_net::http::Servers;
 use skyward_net::release::{Installed, Release, Unanswered};
@@ -35,11 +37,12 @@ use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
 use skyward_systems::Who;
 use skyward_ui::app::{
-    App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
+    Answer, App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, Clock, FileQuestion, Unfinished, UnfinishedMedia, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
     FileRow, FileTask, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
-    RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
-    INSTALL_UNFINISHED, USB_DRIVE,
+    PlaceNow, RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
+    INSTALL_UNFINISHED, SD_CARD, USB_DRIVE,
 };
+use skyward_ui::boot::PanelWait;
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
@@ -64,6 +67,15 @@ const LEAVE_AFTER_MS: u64 = 1500;
 /// How long after the screen starts a touch panel may still come up; with
 /// none by then, the pages are worked with the keys, their light shown.
 const TOUCH_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the loop looks while the screen says the recovery is
+/// starting, for the touchscreen to be taken in as soon as it comes
+/// (dev8.4); its limits are skyward_ui::boot's.
+const STARTING_LOOK_MS: i32 = 100;
+
+/// Where the storage warnings are kept between runs of the recovery in one
+/// boot (dev8.3).
+const WARNINGS: &str = "/skyward/run/storage-warnings";
 
 /// How long a panel gone dark rests, ready to light again at once, before
 /// the display turns off; the phone's own system keeps its panel dozing
@@ -91,7 +103,10 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
+    /// The backlight of the panel the display driver booted with; its normal
+    /// maximum is the one its node in the device tree gives, or else
+    /// `normal`, a share of its range the configuration gives.
+    fn open(normal: Option<f32>) -> Result<Self> {
         let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
             .context("read /sys/class/backlight")?
             .map(|e| e.map(|e| e.path()))
@@ -111,7 +126,7 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let top = normal_max(read("max_brightness")?, normal)?;
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -147,8 +162,11 @@ const NORMAL_MAX: [(&str, &str); 3] = [
 /// The raw backlight level, out of `max`, at the panel's normal maximum.
 /// Above it the panel runs in high brightness mode, which the stock system
 /// keeps for strong sunlight and its slider does not reach. The panel the
-/// display driver booted with gives that maximum in the device tree.
-fn normal_max(max: u32) -> Result<u32> {
+/// display driver booted with gives that maximum in the device tree; a
+/// panel that gives none of [`NORMAL_MAX`], as the FP6's
+/// Novatek panel, which gives only Qualcomm's whole range, has it from
+/// `share`, the configuration's share of the range, where there is one.
+fn normal_max(max: u32, share: Option<f32>) -> Result<u32> {
     let param = "/sys/module/msm_drm/parameters/dsi_display0";
     let boot = fs::read_to_string(param).with_context(|| format!("read {param}"))?;
     // The panel's node, then its configuration after a colon, as in
@@ -169,13 +187,40 @@ fn normal_max(max: u32) -> Result<u32> {
         let cell: [u8; 4] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is not one cell", path.display()))?;
         Ok(u32::from_be_bytes(cell))
     };
-    let (normal, full) = NORMAL_MAX
-        .iter()
-        .find(|(normal, _)| node.join(normal).exists())
-        .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
+    let Some((normal, full)) = NORMAL_MAX.iter().find(|(normal, _)| node.join(normal).exists()) else {
+        let share = share.with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}, and the configuration gives no [display] normal_brightness"))?;
+        return Ok(share_of(max, share));
+    };
     let (normal, full) = (cell(normal)?, cell(full)?);
     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
     Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
+}
+
+/// The raw level that is `share` of `max`, and at least 1, the lowest the
+/// panel lights at.
+fn share_of(max: u32, share: f32) -> u32 {
+    ((f64::from(max) * f64::from(share)).round() as u32).clamp(1, max.max(1))
+}
+
+/// An effect as standard error is told it: what the user typed, a screen
+/// lock's code above all, is told only by its length.
+fn logged(fx: &Effect) -> String {
+    match fx {
+        Effect::Unlock { user, code } => format!("Unlock {{ user: {user}, code: {} characters }}", code.chars().count()),
+        Effect::TermInput(bytes) => format!("TermInput({} bytes)", bytes.len()),
+        Effect::ShellTo(text) => format!("ShellTo({} characters)", text.chars().count()),
+        Effect::SaveText { path, text } => format!("SaveText {{ path: {path:?}, text: {} bytes }}", text.len()),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Whether misc holds a restore's mark, in words for the kernel log.
+fn restore_mark() -> String {
+    match skyward_sys::bcb::read(&skyward_sys::bcb::misc()) {
+        Ok(message) if message.is_restore() => "set".into(),
+        Ok(_) => "not set".into(),
+        Err(e) => format!("not read: {e:#}"),
+    }
 }
 
 /// Leave recovery for the chosen target.
@@ -195,7 +240,12 @@ fn power(target: Target) -> Result<()> {
 /// of files in.
 struct Transfer {
     service: skyward_mtp::Service,
-    offered: bool,
+    /// Internal storage is offered, to be written to or only read.
+    offered: Option<bool>,
+    /// The card is offered, to be written to or only read. The computer's
+    /// writing leases it writable from the session's first write to the
+    /// session's end (dev8.1), not while it is merely offered.
+    card: Option<bool>,
     zone: TimeZone,
 }
 
@@ -212,26 +262,69 @@ impl Transfer {
         };
         let service = skyward_mtp::Service::start(device, zone.clone())?;
         skyward_sys::usb::set_mtp(true);
-        Ok(Transfer { service, offered: false, zone: zone.clone() })
+        Ok(Transfer { service, offered: None, card: None, zone: zone.clone() })
     }
 
-    /// Offer internal storage, named for the computer in `lang`, or take it
-    /// back. Once this returns, nothing the computer had under way in it
-    /// goes on.
-    fn offer(&mut self, offer: bool, lang: Lang) -> Result<()> {
-        if offer != self.offered {
-            let description = skyward_ui::fmt::storage_name(lang).into();
-            let storage = offer.then(|| skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description });
-            self.service.offer(storage)?;
-            self.offered = offer;
+    /// Offer internal storage, named for the computer in `lang`, as
+    /// `access` lets it: to be written to, only read, or not at all. Once
+    /// this returns, nothing the computer had under way in it that `access`
+    /// no longer lets it do goes on.
+    fn offer(&mut self, access: Access, lang: Lang) -> Result<()> {
+        let storage = |writable| skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description: skyward_ui::fmt::storage_name(lang).into(), writable, leases: None };
+        Transfer::set(&self.service, &mut self.offered, Slot::Internal, access, storage)
+    }
+
+    /// Offer the card, named for the computer in `lang`, whatever internal
+    /// storage's state, as `access` lets it. Writable, it stays read-only
+    /// until a session's first write leases it; taken back or made
+    /// read-only, once this returns nothing the computer was writing in it
+    /// goes on and its lease is let go.
+    fn offer_card(&mut self, access: Access, writers: &Arc<Writers>, lang: Lang) -> Result<()> {
+        let leases = skyward_mtp::Leases(writers.clone());
+        let storage = |writable| skyward_mtp::Storage { top: PathBuf::from(SD_CARD), description: skyward_ui::fmt::card_name(lang).into(), writable, leases: Some(leases.clone()) };
+        Transfer::set(&self.service, &mut self.card, Slot::Card, access, storage)
+    }
+
+    fn set(service: &skyward_mtp::Service, now: &mut Option<bool>, slot: Slot, access: Access, storage: impl Fn(bool) -> skyward_mtp::Storage) -> Result<()> {
+        let want = access.offered();
+        let done = match (*now, want) {
+            (was, want) if was == want => return Ok(()),
+            (_, None) => service.offer(slot, None),
+            (Some(true), Some(false)) => service.read_only(slot, storage(false)),
+            (_, Some(writable)) => service.offer(slot, Some(storage(writable))),
+        };
+        match done {
+            Ok(()) => {
+                *now = want;
+                Ok(())
+            }
+            // Given back, or made read-only, but the computer's writing in
+            // it not let rest: it stands as asked, and the work that wanted
+            // it hears why it should not start (dev8.2).
+            Err(e) if e.downcast_ref::<skyward_mtp::Unrested>().is_some() => {
+                *now = want;
+                Err(e)
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
-    /// Stop serving: a port at rest goes back to adb alone first.
+    /// Take the card back at once, without waiting for work in it to end,
+    /// as for a card taken out of the slot.
+    fn drop_card_now(&mut self) {
+        if self.card.take().is_some()
+            && let Err(e) = self.service.drop_now(Slot::Card)
+        {
+            let _ = skyward_sys::kmsg(&format!("file transfer was not told the card is gone: {e:#}"));
+        }
+    }
+
+    /// Stop serving: a port at rest goes back to adb alone first, unless it
+    /// offers adb alone already, as after it did not take file transfer.
     fn stop(self, rests: bool) -> Result<()> {
         skyward_sys::usb::set_mtp(false);
-        let switched = if rests { skyward_sys::usb::switch("adb", USB_TIMEOUT) } else { Ok(()) };
+        let alone = skyward_sys::prop("sys.usb.state").as_deref() == Some("adb");
+        let switched = if rests && !alone { skyward_sys::usb::switch("adb", USB_TIMEOUT) } else { Ok(()) };
         let stopped = self.service.stop();
         switched.and(stopped)
     }
@@ -242,7 +335,7 @@ impl Transfer {
 /// work can start, which the page is told otherwise.
 fn withhold(transfer: &mut Option<Transfer>, app: &mut App, now: u64) -> Result<bool> {
     let Some(t) = transfer else { return Ok(true) };
-    match t.offer(false, app.state.lang) {
+    match t.offer(Access::Away, app.state.lang) {
         Ok(()) => Ok(true),
         Err(e) => {
             skyward_sys::kmsg(&format!("file transfer kept internal storage: {e:#}"))?;
@@ -278,6 +371,7 @@ fn plug(app: &mut App, was: &Option<skyward_info::Battery>, is: &Option<skyward_
 struct Untaken {
     battery: skyward_sys::ToldOnce,
     details: skyward_sys::ToldOnce,
+    stderr: skyward_sys::ToldOnce,
 }
 
 /// Take in how reading `what` went, `why` it failed where it did. A reading
@@ -348,6 +442,7 @@ fn in_place(place: Place, path: &str) -> PathBuf {
     let top = match place {
         Place::Storage => Path::new(skyward_crypto::data::SDCARD),
         Place::UsbDrive => Path::new(USB_DRIVE),
+        Place::SdCard => Path::new(SD_CARD),
     };
     if path.is_empty() {
         top.to_path_buf()
@@ -470,14 +565,47 @@ fn held(m: &skyward_backup::Manifest) -> Held {
         device: m.device.clone(),
         system: m.system.clone(),
         slot: skyward_vab::Slot::from_suffix(&m.slot),
+        check_failed: m.failed_check().map(str::to_string),
+        notes: m.notes.clone(),
     }
+}
+
+/// A restore that did not end, as its note and the log beside it keep it,
+/// for its page: which parts of the backup it was writing, by where they
+/// go among the backup page's parts, the manifest saying where it can be
+/// read and the names saying otherwise.
+fn unfinished(note: backup::Note, cfg: &DeviceConfig) -> Unfinished {
+    let folder = note.folder.display().to_string();
+    let name = note.folder.file_name().map_or_else(|| folder.clone(), |n| n.to_string_lossy().into_owned());
+    let manifest = skyward_backup::Manifest::read(&note.folder).ok();
+    let mut parts = [false; 5];
+    for part in &note.parts {
+        let kind = manifest.as_ref().and_then(|m| m.items.iter().find(|i| &i.name == part)).map(|i| i.part).unwrap_or(match part.as_str() {
+            "data" => skyward_backup::Part::Data,
+            "media" => skyward_backup::Part::Media,
+            name if cfg.backup.efs.iter().any(|e| e == name) => skyward_backup::Part::Efs,
+            "boot" | "init_boot" | "vendor_boot" | "dtbo" | "vbmeta" | "vbmeta_system" | "vbmeta_vendor" | "recovery" => skyward_backup::Part::Boot,
+            _ => skyward_backup::Part::System,
+        });
+        parts[skyward_backup::Part::ALL.iter().position(|&p| p == kind).expect("every part is listed")] = true;
+    }
+    let log = settings::note(backup::RESTORE_LOG).ok().flatten();
+    // How internal storage was being restored, as the note says; a note a
+    // Skyward before kept says nothing of it, which is not taken for either.
+    let media = match (parts[skyward_backup::Part::ALL.iter().position(|&p| p == skyward_backup::Part::Media).expect("every part is listed")], note.media) {
+        (false, _) => UnfinishedMedia::None,
+        (true, Some(backup::MediaMode::Merge)) => UnfinishedMedia::Merge,
+        (true, Some(backup::MediaMode::Mirror)) => UnfinishedMedia::Mirror,
+        (true, None) => UnfinishedMedia::Unknown,
+    };
+    Unfinished { place: place_of(&note.folder), name, folder, names: note.parts, parts, failed: note.failed, partial: note.partial, attempts: note.attempts, log, media }
 }
 
 /// Look for backups in the places asked, the restore page showing what is
 /// found and saying why a place could not be looked in.
-fn find_backups(app: &mut App, storage: bool, usb: bool, now: u64) {
+fn find_backups(app: &mut App, storage: bool, usb: bool, card: bool, now: u64) {
     let mut found = Vec::new();
-    for (place, look) in [(Place::Storage, storage), (Place::UsbDrive, usb)] {
+    for (place, look) in [(Place::Storage, storage), (Place::UsbDrive, usb), (Place::SdCard, card)] {
         if look {
             match backups_at(place) {
                 Ok(mut there) => found.append(&mut there),
@@ -485,32 +613,81 @@ fn find_backups(app: &mut App, storage: bool, usb: bool, now: u64) {
             }
         }
     }
-    app.set_backups(found);
+    app.set_backups_at(found, now);
 }
 
-/// Delete the backup in `folder` of `place`; a USB drive, shown read-only,
-/// is made writable for it and read-only again after.
-fn delete_backup(place: Place, folder: &Path) -> Result<()> {
-    let drive = Path::new(USB_DRIVE);
-    if place == Place::UsbDrive {
-        skyward_block::mount::remount_writable(drive, true)?;
+/// The place a backup's folder is in, by where that is shown.
+fn place_of(folder: &Path) -> Place {
+    if folder.starts_with(USB_DRIVE) {
+        Place::UsbDrive
+    } else if folder.starts_with(SD_CARD) {
+        Place::SdCard
+    } else {
+        Place::Storage
     }
+}
+
+/// Delete the backup in `folder`; a USB drive or a card, whose `writers`
+/// come with it, is held writable for it, read-only again after where
+/// nobody else writes to it.
+fn delete_backup(folder: &Path, writers: Option<&Arc<Writers>>) -> Result<()> {
+    let lease = writers.map(|w| w.acquire("deleting a backup")).transpose()?;
     let deleted = fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display()));
-    if place == Place::UsbDrive {
-        let read_only = skyward_block::mount::remount_writable(drive, false);
-        deleted?;
-        return read_only;
-    }
+    drop(lease);
     deleted
+}
+
+/// Who writes to the removable places that `paths` are in, which are
+/// shown: `usb` the USB drive's, `card` the card's.
+fn removable_in(paths: &[&Path], usb: &Arc<Writers>, card: &Arc<Writers>) -> Vec<Arc<Writers>> {
+    [usb, card].into_iter().filter(|w| paths.iter().any(|p| p.starts_with(w.at())) && w.standing().shown).cloned().collect()
+}
+
+/// Hold each of `places` writable for `who`, until the holds are let go:
+/// one that cannot be made writable holds none, and says why.
+fn hold(places: &[Arc<Writers>], who: &str) -> Result<Vec<Lease>> {
+    places.iter().map(|w| w.acquire(who)).collect()
+}
+
+/// Do `work` on files with the removable places `places` held writable for
+/// it, let go after.
+fn on_removable<T>(places: &[Arc<Writers>], work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let leases = hold(places, "the file manager")?;
+    let done = work();
+    drop(leases);
+    done
+}
+
+/// How the date and time are known, as the clock was set at the start.
+fn clock_known() -> Clock {
+    use skyward_sys::clock::{self, How, Pair};
+    match clock::how() {
+        How::Android => Clock::Android,
+        How::ByHand => match settings::note(clock::KEPT).ok().flatten().as_deref().and_then(Pair::read) {
+            Some(pair) => Clock::ByHand { set: pair.set },
+            None => Clock::Unknown,
+        },
+        How::Unknown => Clock::Unknown,
+    }
 }
 
 /// How backing up or restoring ended, as its page tells it.
 fn backup_end(end: backup::End) -> BackupEnd {
     match end {
-        backup::End::Saved(folder) => {
-            BackupEnd::Saved(folder.file_name().expect("a backup's folder has a name").to_string_lossy().into_owned())
-        }
-        backup::End::Restored { unmade } => BackupEnd::Restored { unmade: unmade.iter().map(|p| p.display().to_string()).collect() },
+        backup::End::Saved { folder, failed_check, notes } => BackupEnd::Saved {
+            name: folder.file_name().expect("a backup's folder has a name").to_string_lossy().into_owned(),
+            failed_check,
+            notes,
+        },
+        backup::End::Restored { unmade, verity_lost, left, media } => BackupEnd::Restored {
+            media: media.map(|(how, taken)| (how == backup::MediaMode::Mirror, taken.entries)),
+            unmade: unmade.iter().map(|p| p.display().to_string()).collect(),
+            verity_lost: verity_lost.len(),
+            verity_some: verity_lost.iter().take(5).map(|(p, why)| format!("{} ({why})", p.display())).collect(),
+            left: left.len(),
+            left_some: left.iter().take(5).map(|l| format!("{}: {}", l.rel.display(), l.why)).collect(),
+        },
+        backup::End::Checked(checked) => BackupEnd::Checked(checked),
         backup::End::Stopped => BackupEnd::Stopped,
         backup::End::Refused(refusal) => BackupEnd::Refused(match refusal {
             backup::Refusal::Room { needed, free } => BackupRefusal::Room { needed, free },
@@ -518,6 +695,7 @@ fn backup_end(end: backup::End) -> BackupEnd {
             backup::Refusal::OtherPhone(device) => BackupRefusal::OtherPhone(device),
             backup::Refusal::Resized(name) => BackupRefusal::Resized(name),
             backup::Refusal::OlderAndroid { was, now } => BackupRefusal::OlderAndroid { was, now },
+            backup::Refusal::Unchecked(why) => BackupRefusal::Unchecked(why),
         }),
         backup::End::Failed(why) => BackupEnd::Failed(why),
     }
@@ -533,57 +711,247 @@ fn unix_ms_now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is before 1970")?.as_millis() as i64)
 }
 
-/// The USB drive plugged in, and whether it is shown at [`USB_DRIVE`] or
-/// why it could not be.
+/// Whether the filesystem mounted at `at` takes writes.
+fn takes_writes(at: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(at.as_os_str().as_bytes()) else { return false };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statvfs(c.as_ptr(), &mut s) == 0 && s.f_flag & libc::ST_RDONLY == 0 }
+}
+
+/// A USB drive plugged in, or a card in the slot, and whether it is shown
+/// where its place is or why it could not be, or it was ejected.
 struct Plugged {
     drive: Drive,
     shown: Result<(), String>,
 }
 
-/// Look for the USB drive plugged in: one gone is taken away from where it
-/// was shown, even with files on it still open, and one found in two looks
-/// running is shown, the kernel having listed its partitions by then.
-/// `seen` is a drive found by the look before that is not shown yet. What
-/// the pages are told comes back when it changed.
-fn look_for_drive(plugged: &mut Option<Plugged>, seen: &mut Option<String>) -> Result<Option<Option<UsbDrive>>> {
-    let found = usb::drives()?.into_iter().find(Drive::ready);
-    if let Some(p) = plugged {
-        if found.is_some_and(|d| d.disk == p.drive.disk) {
+/// Where the recovery binds an empty folder, read-only, where a removable
+/// place is shown no longer.
+const VACANT: &str = "/skyward/run/vacant";
+
+/// The storages work of Skyward's own has from file transfer while it
+/// goes on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Taken {
+    internal: Access,
+    card: Access,
+}
+
+/// What file transfer may do in a storage while work of Skyward's own has
+/// it (dev8.1): all it may otherwise, only read (the work reads a backup
+/// there, which nothing is to change meanwhile), or nothing (the work
+/// writes there, or reads what is to stay as it is from it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Access {
+    #[default]
+    Full,
+    Read,
+    Away,
+}
+
+/// Away where `held`, all else as it is.
+fn away_if(held: bool) -> Access {
+    if held { Access::Away } else { Access::Full }
+}
+
+/// Only read where `read`.
+fn read_if(read: bool) -> Access {
+    if read { Access::Read } else { Access::Full }
+}
+
+impl Access {
+    /// Offered, and then writable; or not offered.
+    fn offered(self) -> Option<bool> {
+        match self {
+            Access::Full => Some(true),
+            Access::Read => Some(false),
+            Access::Away => None,
+        }
+    }
+
+    /// The more held of the two.
+    fn and(self, other: Access) -> Access {
+        self.max(other)
+    }
+}
+
+/// A removable place as the runtime follows it: where it is shown, what is
+/// in it, a disk found by the look before that is not shown yet, and who
+/// writes to it.
+struct Removable {
+    place: Place,
+    at: &'static str,
+    plugged: Option<Plugged>,
+    seen: Option<String>,
+    /// Whether it has been looked for once: only the first look takes
+    /// away what a recovery before this one left shown with nothing
+    /// plugged in.
+    looked: bool,
+    /// Who writes to it: read-only while nobody does.
+    writers: Arc<Writers>,
+}
+
+impl Removable {
+    fn new(place: Place) -> Removable {
+        let (at, what) = match place {
+            Place::UsbDrive => (USB_DRIVE, "USB drive"),
+            Place::SdCard => (SD_CARD, "card"),
+            Place::Storage => unreachable!("internal storage is not plugged in"),
+        };
+        let tell = Box::new(|line: &str| {
+            let _ = skyward_sys::kmsg(line);
+        });
+        let writers = Writers::new(Path::new(at), what, Box::new(skyward_block::writers::Kernel), tell);
+        Removable { place, at, plugged: None, seen: None, looked: false, writers }
+    }
+
+    /// What it is called in the kernel log.
+    fn what(&self) -> &'static str {
+        match self.place {
+            Place::UsbDrive => "USB drive",
+            _ => "card",
+        }
+    }
+
+    /// Whether a drive is shown there now.
+    fn shown(&self) -> bool {
+        self.plugged.as_ref().is_some_and(|p| p.shown.is_ok())
+    }
+
+    /// Bind an empty folder, read-only, where the place was shown: what
+    /// would yet be written under its path is refused rather than kept in
+    /// the recovery's memory.
+    fn vacate(&self) -> Result<()> {
+        match skyward_block::mount::vacate(Path::new(self.at), Path::new(VACANT)) {
+            Ok(()) => skyward_sys::kmsg(&format!("{} is an empty folder, read-only, until a {} is shown there again", self.at, self.what())),
+            Err(e) => skyward_sys::kmsg(&format!("{} is left as the folder beneath: {e:#}", self.at)),
+        }
+    }
+
+    /// The drive shown was unmounted to be taken out: nothing is shown
+    /// there until it is taken out and put in again.
+    fn ejected(&mut self) -> Result<()> {
+        if let Some(p) = &mut self.plugged {
+            p.shown = Err("ejected".into());
+        }
+        self.vacate()
+    }
+
+    /// Look for what is plugged in among `found`: one gone is taken away
+    /// from where it was shown, even with files on it still open, its
+    /// writers coming to nothing and its place left empty and read-only;
+    /// one found in two looks running is shown, the kernel having listed
+    /// its partitions by then. What the pages are told comes back when it
+    /// changed.
+    fn look(&mut self, found: Option<Drive>) -> Result<Option<Option<UsbDrive>>> {
+        let at = Path::new(self.at);
+        if let Some(p) = &self.plugged {
+            if found.is_some_and(|d| d.disk == p.drive.disk) {
+                return Ok(None);
+            }
+            let shown = p.shown.is_ok();
+            let disk = p.drive.disk.clone();
+            self.writers.gone();
+            if shown {
+                skyward_block::mount::umount_detach(at)?;
+                skyward_sys::kmsg(&format!("{} {disk} is gone, taken out without being ejected", self.what()))?;
+                self.vacate()?;
+            } else {
+                skyward_sys::kmsg(&format!("{} {disk} is gone", self.what()))?;
+            }
+            self.plugged = None;
+            self.seen = None;
+            return Ok(Some(None));
+        }
+        // What a recovery that ran before this one, and stopped, left
+        // shown where the place is: the drive's own, kept as it is; the
+        // empty folder left where one was taken out, kept until a drive
+        // comes; or something else, taken away before the drive is shown
+        // there.
+        let left = skyward_block::mount::visible(at)?;
+        let Some(drive) = found else {
+            self.seen = None;
+            if let Some(v) = left.filter(|v| !v.vacant()).filter(|_| !std::mem::replace(&mut self.looked, true)) {
+                skyward_sys::kmsg(&format!(
+                    "{} {}:{} ({}) is shown at {} with nothing plugged in, left by the recovery before this one; it is taken away",
+                    self.what(),
+                    v.device.0,
+                    v.device.1,
+                    v.filesystem,
+                    self.at
+                ))?;
+                skyward_block::mount::umount_detach(at)?;
+                self.vacate()?;
+            }
+            self.looked = true;
+            return Ok(None);
+        };
+        self.looked = true;
+        if self.seen.as_deref() != Some(drive.disk.as_str()) {
+            self.seen = Some(drive.disk.clone());
             return Ok(None);
         }
-        if p.shown.is_ok() {
-            skyward_block::mount::umount_detach(Path::new(USB_DRIVE))?;
-        }
-        skyward_sys::kmsg(&format!("USB drive {} is gone", p.drive.disk))?;
-        *plugged = None;
-        *seen = None;
-        return Ok(Some(None));
+        let kept = left.as_ref().filter(|v| !v.vacant()).and_then(|v| usb::shown_of(&drive, v.device, usb::number).map(|part| (part, v)));
+        let shown = match kept {
+            // Shown already, read-only or writable as it was left: it is
+            // not shown again, which the kernel refuses as busy; nobody
+            // writing to it, the account of its writers makes it read-only.
+            Some((part, v)) => {
+                let writable = takes_writes(at);
+                let how = if writable { "writable" } else { "read only" };
+                skyward_sys::kmsg(&format!(
+                    "{} {part} is shown at {} as {} already, by the recovery before this one; it stays shown, {how}",
+                    self.what(),
+                    self.at,
+                    v.filesystem
+                ))?;
+                self.writers.shown(writable);
+                Ok(())
+            }
+            None => {
+                match &left {
+                    // The empty folder bound where a drive was taken out
+                    // holds no file anyone could have open.
+                    Some(v) if v.vacant() => skyward_block::mount::umount(at)?,
+                    Some(v) => {
+                        skyward_sys::kmsg(&format!(
+                            "{} {}:{} ({}) is shown at {}, which is not {}; it is taken away first",
+                            self.what(),
+                            v.device.0,
+                            v.device.1,
+                            v.filesystem,
+                            self.at,
+                            drive.disk
+                        ))?;
+                        skyward_block::mount::umount_detach(at)?;
+                    }
+                    None => {}
+                }
+                match usb::mount(&drive, at) {
+                    Ok((part, filesystem)) => {
+                        skyward_sys::kmsg(&format!("{} {part} shown at {} as {filesystem}", self.what(), self.at))?;
+                        self.writers.shown(false);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        skyward_sys::kmsg(&format!("{} {} not shown: {e:#}", self.what(), drive.disk))?;
+                        if let Err(again) = self.vacate() {
+                            skyward_sys::kmsg(&format!("{again:#}"))?;
+                        }
+                        Err(format!("{e:#}"))
+                    }
+                }
+            }
+        };
+        let told = match &shown {
+            Ok(()) => UsbDrive::Shown,
+            Err(why) => UsbDrive::Unreadable(why.clone()),
+        };
+        self.plugged = Some(Plugged { drive, shown });
+        self.seen = None;
+        Ok(Some(Some(told)))
     }
-    let Some(drive) = found else {
-        *seen = None;
-        return Ok(None);
-    };
-    if seen.as_deref() != Some(drive.disk.as_str()) {
-        *seen = Some(drive.disk.clone());
-        return Ok(None);
-    }
-    let shown = match usb::mount(&drive, Path::new(USB_DRIVE)) {
-        Ok((part, filesystem)) => {
-            skyward_sys::kmsg(&format!("USB drive {part} shown at {USB_DRIVE} as {filesystem}"))?;
-            Ok(())
-        }
-        Err(e) => {
-            skyward_sys::kmsg(&format!("USB drive {} not shown: {e:#}", drive.disk))?;
-            Err(format!("{e:#}"))
-        }
-    };
-    let told = match &shown {
-        Ok(()) => UsbDrive::Shown,
-        Err(why) => UsbDrive::Unreadable(why.clone()),
-    };
-    *plugged = Some(Plugged { drive, shown });
-    *seen = None;
-    Ok(Some(Some(told)))
 }
 
 /// What a choice on the clash page asks of the work on files.
@@ -627,6 +995,8 @@ fn part(step: Step) -> Part {
         Step::Art => Part::Art,
         Step::Logs => Part::Logs,
         Step::Updates => Part::Updates,
+        Step::MediaKept => Part::MediaKept,
+        Step::DataKeepingKeys => Part::DataKeepingKeys,
     }
 }
 
@@ -642,6 +1012,8 @@ fn step(choice: Wipe) -> Step {
         Wipe::Cache => Step::Cache,
         Wipe::Logs => Step::Logs,
         Wipe::Updates => Step::Updates,
+        Wipe::MediaAdvanced => Step::MediaKept,
+        Wipe::DataPreserveKeys => Step::DataKeepingKeys,
         Wipe::All => unreachable!("everything is a factory reset, not a part of one"),
     }
 }
@@ -690,8 +1062,8 @@ fn rescue_wipe(app: &mut App) -> Result<Eraser> {
 /// data partition, and the cache partition, made afresh as `reformat`
 /// where the system asked for that filesystem; `logs` are the phone's own
 /// log folders. `asked` when the system asked for it.
-fn parts_wipe(app: &mut App, steps: Vec<Step>, logs: &[String], asked: bool, reformat: Option<String>) -> Result<Eraser> {
-    match wipe::parts(steps, logs, reformat) {
+fn parts_wipe(app: &mut App, steps: Vec<Step>, logs: &[String], tee: &[String], asked: bool, reformat: Option<String>) -> Result<Eraser> {
+    match wipe::parts(steps, logs, tee, reformat) {
         Ok(parts) => {
             app.erase_started(false, asked, parts.steps().into_iter().map(part).collect());
             Eraser::start(move |tell| parts.carry_out(tell))
@@ -827,6 +1199,7 @@ enum Incoming {
     Input(Event),
     Asked(Request),
     Drive(Option<UsbDrive>),
+    Card(Option<UsbDrive>),
 }
 
 /// What a request on the recovery socket comes to. adbd asks for fastboot
@@ -1143,6 +1516,10 @@ struct Pages<'a> {
     screen: Canvas,
     inputs: Inputs,
     started: Instant,
+    /// When the module that brings the touchscreen was first seen loaded,
+    /// and whether a panel coming up has been told the log (dev8.4).
+    loaded_at: Option<Instant>,
+    panel_told: bool,
     /// Whether the wait for a touch panel to come up is over.
     touch_known: bool,
     /// adbd and fastbootd ask over it to go over to fastboot and back.
@@ -1213,6 +1590,8 @@ struct Pages<'a> {
     relabeler: Option<filework::Worker>,
     /// Backing up or restoring under way.
     backuper: Option<backup::Worker>,
+    /// The power the charger feeds in, averaged over the last seconds.
+    meter: skyward_info::PowerMeter,
     /// An update's merge followed: one the recovery found under way, which
     /// the kernel took up again as the snapshots were mapped, or one started
     /// on the update page.
@@ -1237,10 +1616,22 @@ struct Pages<'a> {
     skyward_updater: Option<updates::Worker>,
     /// The terminal page's shell, from when the page first asks for one.
     shell: Option<pty::Shell>,
-    /// The USB drive plugged in, looked for each second.
-    plugged: Option<Plugged>,
-    seen: Option<String>,
+    /// The USB drive plugged in and the card in the slot, each looked for
+    /// each second; where the phone's table puts its card slots.
+    usb_drive: Removable,
+    sd_card: Removable,
+    card_slots: Vec<String>,
     drive_at: Instant,
+    /// The holds that keep the removable places the work on files under
+    /// way writes in writable for it.
+    job_leases: Vec<Lease>,
+    /// The storages the backup, restore or check under way reads or writes
+    /// its backup in, or restores into: file transfer offers neither while
+    /// it goes on.
+    held: Taken,
+    /// Why a removable place was last left writable with nobody writing
+    /// to it, as the log was told.
+    stuck_told: skyward_sys::ToldOnce,
 }
 
 impl<'a> Pages<'a> {
@@ -1260,6 +1651,7 @@ impl<'a> Pages<'a> {
         let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         let fonts = Fonts::load(font, 0, mono)?;
         let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        skyward_sys::boot_mark("the display is up")?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1274,10 +1666,11 @@ impl<'a> Pages<'a> {
         }
         eprintln!("display {}", surface.describe());
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
+        skyward_sys::boot_mark(&format!("the keys are read, the touch panel {}", if inputs.has_panel() { "with them" } else { "still to come" }))?;
         let started = Instant::now();
         let control = Control::open()?;
         let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
-        let backlight = Backlight::open()?;
+        let backlight = Backlight::open(cfg.display.normal_brightness)?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
@@ -1296,6 +1689,27 @@ impl<'a> Pages<'a> {
         };
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
         app.set_screen_corners(cfg.display.corner_radius as f32);
+        // While the module that brings the touchscreen loads, the screen
+        // says the recovery is starting, and nothing is touched (dev8.3);
+        // and where it has loaded, until its panel comes or it is clear none
+        // will (dev8.4 review: a load ended a moment before, the panel not
+        // there yet, went past the wait).
+        if skyward_ui::boot::wait_at_start(crate::background_modules(), inputs.has_panel()) {
+            app.set_starting();
+        }
+        // What a recovery before this one in this boot warned of still
+        // stands (dev8.3).
+        match fs::read_to_string(WARNINGS) {
+            Ok(text) => {
+                let kept = skyward_ui::app::read_warnings(&text);
+                if !kept.is_empty() {
+                    skyward_sys::kmsg(&format!("{} storage warnings stand from the recovery before this one", kept.len()))?;
+                }
+                app.set_warnings(kept);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => skyward_sys::kmsg(&format!("the storage warnings kept are not read: {e}"))?,
+        }
         // The settings kept from the starts before are back before the first
         // frame, and before file transfer starts with its switch and the time
         // zone. The pages speak the language chosen then, or else the one the
@@ -1331,6 +1745,8 @@ impl<'a> Pages<'a> {
         // besides the panel's: made ready now, the first slide finds them so.
         Canvas::keep_ready(w, h, 3);
         let readings = Readings::start(cfg)?;
+        // The partitions no image goes to, whichever page installs it.
+        skyward_install::protect(cfg.partitions.protected.clone());
         let read_at = Instant::now();
         let fastboot = first == Screen::Fastboot;
         let port_at = Instant::now();
@@ -1406,6 +1822,8 @@ impl<'a> Pages<'a> {
             screen,
             inputs,
             started,
+            loaded_at: None,
+            panel_told: false,
             touch_known: false,
             control,
             haptics,
@@ -1439,6 +1857,7 @@ impl<'a> Pages<'a> {
             worker: None,
             relabeler: None,
             backuper: None,
+            meter: skyward_info::PowerMeter::default(),
             merger: None,
             systems_worker,
             switch_asked: false,
@@ -1451,9 +1870,13 @@ impl<'a> Pages<'a> {
             skyward_checker: None,
             skyward_updater: None,
             shell: None,
-            plugged: None,
-            seen: None,
+            usb_drive: Removable::new(Place::UsbDrive),
+            sd_card: Removable::new(Place::SdCard),
+            card_slots: Vec::new(),
             drive_at: Instant::now(),
+            job_leases: Vec::new(),
+            held: Taken::default(),
+            stuck_told: skyward_sys::ToldOnce::new(),
         })
     }
 
@@ -1468,7 +1891,7 @@ impl<'a> Pages<'a> {
                 self.erase_leaves = true;
             }
             Work::WipeCache { reformat } => {
-                self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &cfg.wipe.logs, true, reformat.clone())?);
+                self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &cfg.wipe.logs, &cfg.backup.data_skipped, true, reformat.clone())?);
                 self.erase_leaves = true;
             }
             Work::Sideload { .. } => {
@@ -1551,8 +1974,21 @@ impl<'a> Pages<'a> {
             && !self.sideloading
             && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
         {
-            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-            self.app.report(&format!("{e:#}"), monotonic_ms());
+            self.transfer_not_taken(&e, monotonic_ms())?;
+        }
+        // A restore cut off partway left a note of what it was writing; the
+        // restore page tells of it, until it is left, where no other work
+        // has the screen.
+        if !self.fastboot && self.eraser.is_none() && self.installer.is_none() && self.part_worker.is_none() {
+            match backup::Note::kept() {
+                Ok(Some(note)) => {
+                    let why = note.failed.clone().unwrap_or_else(|| "not known: cut off while writing".into());
+                    skyward_sys::kmsg(&format!("a restore of {:?} from {} did not end, attempt {}: {why}", note.parts, note.folder.display(), note.attempts))?;
+                    self.app.set_unfinished(Some(unfinished(note, self.cfg)), true);
+                }
+                Ok(None) => {}
+                Err(e) => skyward_sys::kmsg(&format!("whether a restore was cut off is not known: {e:#}"))?,
+            }
         }
         if let Some(slot) = self.info.slot {
             let standing = skyward_vab::standing(slot)?;
@@ -1575,6 +2011,19 @@ impl<'a> Pages<'a> {
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
+        self.app.state.never_restored = cfg.backup.never_restored.clone();
+        self.app.set_clock(clock_known(), monotonic_ms());
+        // The card slot, where the phone's own table gives vold one: a
+        // table that does not read leaves the phone without, and the pages
+        // without the card's place.
+        self.card_slots = skyward_block::fstab::card_slots().unwrap_or_else(|e| {
+            let _ = skyward_sys::kmsg(&format!("where the card slot is is not known: {e:#}"));
+            Vec::new()
+        });
+        if !self.card_slots.is_empty() {
+            skyward_sys::kmsg(&format!("the card slot is at {:?}", self.card_slots))?;
+        }
+        self.app.state.card_slot = !self.card_slots.is_empty();
         self.drive_at = Instant::now();
         Ok(())
     }
@@ -1587,10 +2036,58 @@ impl<'a> Pages<'a> {
         let now = monotonic_ms();
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
-            power(self.leave)?;
+            self.leave_for(self.leave)?;
         }
-        if !self.touch_known && self.started.elapsed() >= TOUCH_WAIT {
+        if self.app.starting() {
+            // What came under /dev/input since the last turn is taken in
+            // first: the panel its module brought may have come a moment
+            // after the load returned (dev8.4; dev8.3 acceptance A).
+            self.inputs.look()?;
+            let loading = crate::background_loading();
+            if !loading && self.loaded_at.is_none() {
+                self.loaded_at = Some(Instant::now());
+            }
+            let since = self.loaded_at.map(|at| at.elapsed().as_millis() as u64);
+            let panel = self.inputs.has_panel();
+            match skyward_ui::boot::panel_wait(self.started.elapsed().as_millis() as u64, loading, since, panel) {
+                PanelWait::Wait => {}
+                PanelWait::Ready => {
+                    skyward_sys::boot_mark("the touch panel answers; the pages show")?;
+                    self.touch_known = true;
+                    self.panel_told = true;
+                    self.app.started();
+                }
+                PanelWait::NoPanel => {
+                    skyward_sys::kmsg(&format!(
+                        "no touch panel came up within {} ms of its module loading; the pages are worked with the keys until one does",
+                        skyward_ui::boot::PANEL_AFTER_LOAD_MS
+                    ))?;
+                    skyward_sys::boot_mark("the pages show without the touch panel")?;
+                    self.touch_known = true;
+                    self.app.started();
+                    self.app.touchscreen_missing();
+                }
+                PanelWait::TimedOut => {
+                    skyward_sys::kmsg(&format!(
+                        "the touch panel's module has not loaded in {} s; the pages show, worked with the keys until a panel comes",
+                        skyward_ui::boot::TOUCH_LIMIT_MS / 1000
+                    ))?;
+                    skyward_sys::boot_mark("the pages show without the touch panel")?;
+                    self.touch_known = true;
+                    self.app.started();
+                    self.app.touchscreen_missing();
+                }
+            }
+        }
+        // A panel that comes after the pages showed without one is told the
+        // log as it comes, as the hardware stands (dev8.4).
+        if self.touch_known && !self.panel_told && self.inputs.has_panel() {
+            skyward_sys::kmsg("a touch panel came up; touches work as well as the keys")?;
+            self.panel_told = true;
+        }
+        if !self.touch_known && !self.app.starting() && self.started.elapsed() >= TOUCH_WAIT {
             self.touch_known = true;
+            self.panel_told = self.inputs.has_panel();
             if !self.inputs.has_panel() {
                 skyward_sys::kmsg("no touch panel came up; the pages are worked with the keys")?;
                 self.app.touchscreen_missing();
@@ -1617,9 +2114,20 @@ impl<'a> Pages<'a> {
             self.readings.ask();
             self.asked = Some(Instant::now());
         }
-        let mut drive_told = None;
+        let (mut drive_told, mut card_told) = (None, None);
         if self.drive_at.elapsed().as_secs() >= 1 {
-            drive_told = look_for_drive(&mut self.plugged, &mut self.seen)?;
+            if let Err(e) = skyward_sys::trim_stderr(Path::new(skyward_sys::STDERR_LOG)) {
+                let why = format!("{e:#}");
+                if self.unread.stderr.untold(Some(&why)) {
+                    skyward_sys::kmsg(&format!("the kept standard error was not started afresh: {why}"))?;
+                }
+            }
+            let found = usb::drives()?.into_iter().find(Drive::ready);
+            drive_told = self.usb_drive.look(found)?.map(Incoming::Drive);
+            if self.app.state.card_slot {
+                let found = usb::cards(&self.card_slots)?.into_iter().find(Drive::ready);
+                card_told = self.sd_card.look(found)?.map(Incoming::Card);
+            }
             self.drive_at = Instant::now();
         }
         self.installer_told(now)?;
@@ -1636,13 +2144,17 @@ impl<'a> Pages<'a> {
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
         self.shell_told()?;
-        self.take_in(drive_told, now)?;
+        self.take_in(drive_told.into_iter().chain(card_told).collect(), now)?;
         self.offer_storage(now)
     }
 
     /// What time passing asks for: the motor's clicks and ticks, and the
     /// status bar's clock drawn again as its minute turns.
     fn tick(&mut self, now: u64) -> Result<()> {
+        // What the pages put right goes to the log (dev8.3).
+        for note in self.app.take_notes() {
+            skyward_sys::kmsg(&format!("ui: {note}"))?;
+        }
         for fx in self.app.tick(now) {
             match fx {
                 Effect::Haptic => self.click()?,
@@ -1687,6 +2199,10 @@ impl<'a> Pages<'a> {
                         self.asked = None;
                     }
                     untaken(&mut self.unread.battery, "the battery", battery.as_ref().err())?;
+                    let mut battery = battery;
+                    if let Ok(Some(b)) = battery.as_mut() {
+                        self.meter.take(now, b);
+                    }
                     if let Ok(battery) = battery
                         && battery != self.info.battery
                     {
@@ -1700,6 +2216,12 @@ impl<'a> Pages<'a> {
                         self.asked = None;
                     }
                     untaken(&mut self.unread.details, "the phone's details", all.as_ref().as_ref().err())?;
+                    let mut all = all;
+                    if let Ok(all) = all.as_mut()
+                        && let Some(b) = all.battery.as_mut()
+                    {
+                        self.meter.take(now, b);
+                    }
                     if let Ok(all) = *all
                         && at >= self.read_at
                         && all != self.info
@@ -1726,7 +2248,7 @@ impl<'a> Pages<'a> {
                 let t0 = Instant::now();
                 self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
                 self.surface.present(&self.screen)?;
-                eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
+                eprintln!("{} frame {:?} in {} ms", skyward_sys::stamp(), self.app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
                 }
@@ -1783,6 +2305,8 @@ impl<'a> Pages<'a> {
         // A resting panel turns off once its rest is over.
         let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
         let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000)) };
+        // While the recovery starts the loop looks often, for the panel.
+        let timeout = if self.app.starting() { timeout.min(STARTING_LOOK_MS) } else { timeout };
         sleeper.allow(self.may_sleep()?);
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(i) = &self.installer {
@@ -1951,7 +2475,7 @@ impl Pages<'_> {
                     self.erase_leaves = leaves;
                 } else if cache_after && self.app.state.cache_partition {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None)?);
+                    self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, &self.cfg.backup.data_skipped, false, None)?);
                     self.erase_leaves = leaves;
                 } else if leaves {
                     self.leave_at = Some(now + LEAVE_AFTER_MS);
@@ -1962,7 +2486,7 @@ impl Pages<'_> {
                     if again {
                         bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
                     }
-                    power(target)?;
+                    self.leave_for(target)?;
                 }
             }
         }
@@ -2052,6 +2576,9 @@ impl Pages<'_> {
         }
         if worked {
             self.worker = None;
+            // A USB drive or card the work wrote in is let go of: read-only
+            // again where nobody else writes to it.
+            self.job_leases.clear();
             let folder = self.app.state.files.path.clone();
             list(&mut self.app, folder)?;
         }
@@ -2130,14 +2657,28 @@ impl Pages<'_> {
             match ev {
                 backup::Event::Plan(plan) => self.app.backup_plan(plan),
                 backup::Event::At { item, done, of, checking } => self.app.backup_at(BackupAt { item, done, of, checking }),
+                backup::Event::Mirror(ask) => self.app.mirror_asked(ask, now),
+                backup::Event::Ask(q) => self.app.backup_asked(
+                    FileQuestion { path: q.path.display().to_string(), folder: q.folder, why: q.why, similar: q.similar, changed: q.changed },
+                    now,
+                ),
                 backup::Event::Ended(end) => {
+                    // A restore that stopped partway, or left entries out,
+                    // keeps the phone here, as its note says, until a
+                    // restore of the same parts ends whole.
+                    let partway = matches!(&end, backup::End::Failed(_)) || matches!(&end, backup::End::Restored { left, .. } if !left.is_empty());
                     self.app.backup_ended(backup_end(end), now);
+                    if partway && let Ok(Some(note)) = backup::Note::kept() {
+                        self.app.set_unfinished(Some(unfinished(note, self.cfg)), false);
+                    }
                     backed = true;
                 }
             }
         }
         if backed {
             self.backuper = None;
+            // File transfer offers what the work had again.
+            self.held = Taken::default();
         }
     }
 
@@ -2196,7 +2737,7 @@ impl Pages<'_> {
                     }
                     self.switch_asked = false;
                     self.switched = true;
-                    power(Target::System)?;
+                    self.leave_for(Target::System)?;
                 }
                 systems::Event::Failed(why) => {
                     skyward_sys::kmsg(&format!("work on the systems failed: {why}"))?;
@@ -2364,9 +2905,26 @@ impl Pages<'_> {
                 if let Some(mounted) = &opening.mounted {
                     log_mounted(mounted)?;
                 }
+                if !opening.held.is_empty() {
+                    skyward_sys::kmsg(&format!(
+                        "the users whose own files were open already, the kernel holding their keys: {:?}",
+                        opening.held
+                    ))?;
+                }
                 self.closed = opening.closed;
                 show_closed(&mut self.app, &self.closed)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
+                // Phones whose time daemon keeps its offset in the data
+                // partition, rather than persist, have the real time once
+                // it is open.
+                match skyward_sys::clock::set_from_data() {
+                    Ok(Some(ms)) => {
+                        skyward_sys::kmsg(&format!("clock set to {ms} ms from the RTC and the data partition"))?;
+                        self.app.set_clock(Clock::Android, now);
+                    }
+                    Ok(None) => {}
+                    Err(e) => skyward_sys::kmsg(&format!("clock not set from the data partition: {e:#}"))?,
+                }
             }
             decrypt::Ended::Opened(Err(why)) => {
                 skyward_sys::kmsg(&format!("the data partition stays closed: {why}"))?;
@@ -2432,20 +2990,37 @@ impl Pages<'_> {
     }
 
     /// Internal storage goes to the computer while it is open, and no
-    /// erasing or installing could take it away. File transfer that does
-    /// not follow, or whose service ended, stops, and the page says why.
+    /// erasing or installing could take it away; the card while it is
+    /// shown, whatever internal storage's state. Neither goes while a
+    /// backup, restore or check has it. File transfer that does not
+    /// follow, or whose service ended, stops, and the page says why. With
+    /// nobody writing to it, the card is read-only.
     fn offer_storage(&mut self, now: u64) -> Result<()> {
+        let lang = self.app.state.lang;
+        let shown = self.app.state.sd_card == Some(UsbDrive::Shown) && self.sd_card.shown();
+        let card = if shown { self.held.card } else { Access::Away };
         let kept = match &mut self.transfer {
             Some(t) if !t.service.running() => Err(anyhow!("the file transfer service ended")),
+            // The port did not take file transfer where something else had
+            // it, and went back to adb alone.
+            Some(_) if !skyward_sys::usb::mtp() => Err(anyhow!("the port did not take file transfer and offers adb alone")),
             Some(t) => {
-                let offer = self.app.state.data.storage_open() && self.eraser.is_none() && self.installer.is_none();
-                t.offer(offer, self.app.state.lang).and_then(|()| {
-                    if &t.zone != self.app.state.zone() {
-                        t.zone = self.app.state.zone().clone();
-                        t.service.set_zone(t.zone.clone())?;
-                    }
-                    Ok(())
-                })
+                let open = self.app.state.data.storage_open() && self.eraser.is_none() && self.installer.is_none();
+                let internal = if open { self.held.internal } else { Access::Away };
+                // A card gone is let go of at once; what Skyward's own work
+                // holds of a storage was taken before the work started.
+                if !shown {
+                    t.drop_card_now();
+                }
+                t.offer(internal, lang)
+                    .and_then(|()| t.offer_card(card, &self.sd_card.writers, lang))
+                    .and_then(|()| {
+                        if &t.zone != self.app.state.zone() {
+                            t.zone = self.app.state.zone().clone();
+                            t.service.set_zone(t.zone.clone())?;
+                        }
+                        Ok(())
+                    })
             }
             None => Ok(()),
         };
@@ -2456,7 +3031,57 @@ impl Pages<'_> {
                 Ok(()) => e,
             };
             skyward_sys::kmsg(&format!("file transfer stops: {why:#}"))?;
-            self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")), now);
+            self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(lang, &format!("{why:#}")), now);
+        }
+        // Nobody writing, a removable place left writable is made
+        // read-only, which failing is told once.
+        for r in [&self.sd_card, &self.usb_drive] {
+            if let Err(e) = r.writers.settle() {
+                let why = format!("{e:#}");
+                if self.stuck_told.untold(Some(&why)) {
+                    skyward_sys::kmsg(&format!("the {} stays writable with nobody writing to it: {why}", r.what()))?;
+                }
+            }
+        }
+        self.tell_unrested()?;
+        Ok(())
+    }
+
+    /// Tell the user of every failure to let a card or USB drive rest since
+    /// the last turn (dev8.2): what a session of the computer's, a backup or
+    /// the file manager wrote may not all have gone out to it, or it stayed
+    /// writable; whoever's writing it was, and whether or not the computer
+    /// heard of it. Each is kept on the home page until put right or read,
+    /// and told once on the page the user is on, lit; the place read-only
+    /// again ends the warning that it is not safe to take out (dev8.3).
+    fn tell_unrested(&mut self) -> Result<()> {
+        for (place, r) in [(Place::SdCard, &self.sd_card), (Place::UsbDrive, &self.usb_drive)] {
+            for alert in r.writers.take_alerts() {
+                skyward_sys::kmsg(&format!("the {} could not be let rest as {} let go of it: {}", r.what(), alert.after, alert.failed))?;
+                // Kept on the home page until put right or read, and told
+                // once on the page the user is on, lit (dev8.3).
+                self.app.storage_failed(place, alert.failed.write_out.as_deref(), alert.failed.read_only.as_deref());
+            }
+            // Read-only again, the place is safe to take out.
+            let standing = r.writers.standing();
+            if standing.shown {
+                self.app.place_now(place, if standing.writable { PlaceNow::Writable } else { PlaceNow::ReadOnly });
+            }
+        }
+        if self.app.take_warnings_changed() {
+            self.keep_warnings()?;
+        }
+        Ok(())
+    }
+
+    /// Keep the storage warnings for a recovery started again in this boot
+    /// (dev8.3), written whole before they replace what was kept.
+    fn keep_warnings(&mut self) -> Result<()> {
+        let text = skyward_ui::app::warnings_text(&self.app.state.storage_warnings);
+        let part = format!("{WARNINGS}.part");
+        let kept = fs::write(&part, text).and_then(|()| fs::rename(&part, WARNINGS));
+        if let Err(e) = kept {
+            skyward_sys::kmsg(&format!("the storage warnings are not kept for a recovery started again: {e}"))?;
         }
         Ok(())
     }
@@ -2469,7 +3094,7 @@ impl Pages<'_> {
     /// the recovery socket, each answered as the recovery stands when its
     /// turn comes, and touches and keys. What the pages ask for is done in
     /// the order they ask.
-    fn take_in(&mut self, drive_told: Option<Option<UsbDrive>>, now: u64) -> Result<()> {
+    fn take_in(&mut self, drives_told: Vec<Incoming>, now: u64) -> Result<()> {
         let requests = match &self.control {
             Some(c) => c.requests()?,
             None => Vec::new(),
@@ -2478,13 +3103,38 @@ impl Pages<'_> {
             .arriving
             .take()
             .into_iter()
-            .chain(drive_told.map(Incoming::Drive))
+            .chain(drives_told)
             .chain(requests.into_iter().map(Incoming::Asked))
             .chain(self.inputs.read()?.into_iter().map(Incoming::Input));
         for came in incoming {
             let effects = match came {
-                Incoming::Arrived => self.app.arrive(),
-                Incoming::Drive(drive) => self.app.set_usb_drive(drive),
+                Incoming::Arrived => {
+                    let mut fx = self.app.arrive();
+                    // A recovery started again, the one before it having
+                    // stopped, finds the data partition mounted: it is
+                    // opened on without the decrypt page, the users whose
+                    // keys the kernel still holds open and the rest asked.
+                    if skyward_block::mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))? {
+                        let more = self.app.data_left_open();
+                        if !more.is_empty() {
+                            skyward_sys::kmsg("the data partition is mounted already, by the recovery before this one: it is opened on as far as it opens without what a user knows")?;
+                        }
+                        fx.extend(more);
+                    }
+                    fx
+                }
+                Incoming::Drive(drive) => {
+                    if drive.is_none() {
+                        self.app.place_now(Place::UsbDrive, PlaceNow::TakenOut);
+                    }
+                    self.app.set_usb_drive(drive)
+                }
+                Incoming::Card(card) => {
+                    if card.is_none() {
+                        self.app.place_now(Place::SdCard, PlaceNow::TakenOut);
+                    }
+                    self.app.set_sd_card(card)
+                }
                 Incoming::Asked(asked) => {
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, self.fastboot)
@@ -2497,7 +3147,7 @@ impl Pages<'_> {
             // after it.
             let mut queue = VecDeque::from(effects);
             while let Some(fx) = queue.pop_front() {
-                eprintln!("effect {fx:?}");
+                eprintln!("{} effect {}", skyward_sys::stamp(), logged(&fx));
                 queue.extend(self.effect(fx, now)?);
             }
         }
@@ -2512,8 +3162,36 @@ impl Pages<'_> {
             // Leaving is the user's answer to whatever the request
             // still kept in misc asked.
             Effect::Reboot(target) => {
+                // A restore that did not end keeps the phone here, which
+                // the page tells; the system is not started over it but
+                // as the user asks on that page. Nor is it where whether
+                // one did not end cannot be read.
+                if target == Target::System {
+                    match backup::Note::kept() {
+                        Ok(Some(note)) => {
+                            skyward_sys::kmsg("not starting the system: a restore did not end")?;
+                            self.app.set_unfinished(Some(unfinished(note, self.cfg)), true);
+                            return Ok(Vec::new());
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let why = format!("{e:#}");
+                            skyward_sys::kmsg(&format!("not starting the system: whether a restore did not end is not known: {why}"))?;
+                            self.app.report(&why, now);
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+                skyward_sys::kmsg(&format!("leaving the recovery for {target:?}, as the pages asked; the restore mark in misc: {}", restore_mark()))?;
                 self.done_with_request()?;
-                power(target)?
+                self.leave_for(target)?
+            }
+            Effect::StartAnyway => {
+                skyward_sys::kmsg(&format!("starting the system all the same, as the pages asked; the restore mark in misc: {}", restore_mark()))?;
+                backup::abandon()?;
+                self.app.set_unfinished(None, false);
+                self.done_with_request()?;
+                self.leave_for(Target::System)?
             }
             Effect::Dismiss => self.done_with_request()?,
             Effect::FactoryReset => self.reset_asked(now)?,
@@ -2599,6 +3277,9 @@ impl Pages<'_> {
             Effect::Paste { op, path, into, clash } => self.paste(op, path, into, clash, now)?,
             Effect::Delete(path) => {
                 ensure!(self.worker.is_none(), "work on files is under way already");
+                if !self.write_in(&[Path::new(&path)], now)? {
+                    return Ok(Vec::new());
+                }
                 self.worker = Some(filework::Worker::start(filework::Task::Delete { path: PathBuf::from(&path) })?);
                 self.app.file_job_started(FileTask::Delete { path });
             }
@@ -2609,13 +3290,39 @@ impl Pages<'_> {
             Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems().map_err(|e| format!("{e:#}"))),
             Effect::Filesystem { name, action } => self.filesystem(&name, action, now)?,
             Effect::Backup { parts, place, compress, verify } => self.back_up(parts, place, compress, verify, now)?,
-            Effect::Restore { place, name, parts } => self.restore(place, &name, parts, now)?,
-            Effect::FindBackups { storage, usb } => find_backups(&mut self.app, storage, usb, now),
+            Effect::Restore { place, name, parts, mirror } => self.restore(place, &name, parts, mirror, now)?,
+            Effect::MirrorGo(go) => self.backuper.as_ref().context("no restore asks")?.mirror(go),
+            Effect::CheckBackup { place, name } => self.check_backup(place, name, now)?,
+            // The time set by hand goes to the system clock, and is kept on
+            // /metadata against the RTC's count, which is left as it is.
+            Effect::SetTime(unix) => {
+                use skyward_sys::clock::{self, Pair};
+                let rtc = clock::rtc()?;
+                clock::set_unix(unix, true)?;
+                settings::keep_note(clock::KEPT, &Pair { rtc, real: unix, set: unix }.text())?;
+                skyward_sys::kmsg(&format!("clock set by hand to {unix} s, the RTC counting {rtc} s"))?;
+                self.app.set_now(unix);
+                self.app.set_clock(Clock::ByHand { set: unix }, now);
+            }
+            Effect::FindBackups { storage, usb, card } => find_backups(&mut self.app, storage, usb, card, now),
+            Effect::Eject(place) => return self.eject(place, now),
             Effect::DeleteBackup { place, name } => {
-                let deleted = delete_backup(place, &backups_in(place).join(&name)).map_err(|e| format!("{e:#}"));
+                // Deleting writes where the backup is: file transfer has
+                // nothing of that storage meanwhile.
+                let held = Taken { internal: away_if(place == Place::Storage), card: away_if(place == Place::SdCard) };
+                if !self.take_from_transfer(held, now)? {
+                    return Ok(Vec::new());
+                }
+                let deleted = delete_backup(&backups_in(place).join(&name), self.writers_of(place).as_ref()).map_err(|e| format!("{e:#}"));
+                self.held = Taken::default();
                 return Ok(self.app.backup_deleted(deleted, now));
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
+            Effect::Answer(answer) => self.backuper.as_ref().context("no restore asks")?.answer(match answer {
+                Answer::Skip => skyward_backup::archive::Decision::Skip,
+                Answer::SkipSimilar => skyward_backup::archive::Decision::SkipSimilar,
+                Answer::Abort => skyward_backup::archive::Decision::Abort,
+            }),
             Effect::ReadUpdate => {
                 let slot = self.info.slot.context("only an A/B phone has an update to merge")?;
                 // A merge followed tells where it stands itself.
@@ -2644,6 +3351,11 @@ impl Pages<'_> {
             Effect::CheckUpdate => self.check_update()?,
             Effect::Download(release) => self.download(release, now)?,
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
+            // The FP6 build does not update Skyward from GitHub: nothing
+            // is asked or downloaded, whatever asked for it.
+            Effect::CheckSkyward | Effect::UpdateSkyward(_) if !skyward_ui::SELF_UPDATE => {
+                skyward_sys::kmsg("Skyward's own updates are not in this build; GitHub is not asked")?;
+            }
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
@@ -2675,7 +3387,8 @@ impl Pages<'_> {
                 }
             }
             Effect::SetMode { path, mode } => {
-                let outcome = skyward_files::set_mode(Path::new(&path), mode).map_err(|e| format!("{e:#}"));
+                let places = self.places_of(&[Path::new(&path)]);
+                let outcome = on_removable(&places, || skyward_files::set_mode(Path::new(&path), mode)).map_err(|e| format!("{e:#}"));
                 self.app.mode_set(mode, outcome, now);
             }
             Effect::OpenText(path) => {
@@ -2684,7 +3397,7 @@ impl Pages<'_> {
             }
             // The folder is listed again, for the file's new size
             // and time.
-            Effect::SaveText { path, text } => match skyward_files::replace(Path::new(&path), text.as_bytes()) {
+            Effect::SaveText { path, text } => match on_removable(&self.places_of(&[Path::new(&path)]), || skyward_files::replace(Path::new(&path), text.as_bytes())) {
                 Ok(()) => {
                     self.app.text_saved(Ok(()), now);
                     let folder = self.app.state.files.path.clone();
@@ -2692,7 +3405,7 @@ impl Pages<'_> {
                 }
                 Err(e) => self.app.text_saved(Err(format!("{e:#}")), now),
             },
-            Effect::Rename { path, name } => match skyward_files::rename(Path::new(&path), &name) {
+            Effect::Rename { path, name } => match on_removable(&self.places_of(&[Path::new(&path)]), || skyward_files::rename(Path::new(&path), &name)) {
                 Ok(_) => {
                     self.app.renamed(Ok(()), now);
                     let folder = self.app.state.files.path.clone();
@@ -2727,6 +3440,132 @@ impl Pages<'_> {
     /// system has.
     fn systems(&mut self) -> Result<&mut systems::Worker> {
         self.systems_worker.as_mut().context("this phone holds no second system")
+    }
+
+    /// Take the storages `held` from file transfer before work of Skyward's
+    /// own reads or writes a backup in them, or restores into them; once it
+    /// has, nothing the computer had under way in them goes on, and neither
+    /// is offered again until the work ends. Whether the work can start,
+    /// which the page is told otherwise.
+    fn take_from_transfer(&mut self, held: Taken, now: u64) -> Result<bool> {
+        let lang = self.app.state.lang;
+        if let Some(t) = &mut self.transfer {
+            let writers = &self.sd_card.writers;
+            // Only what the work holds is given up now: what it leaves is
+            // offered as before, and nothing is offered anew until the
+            // storage turn comes.
+            let taken = (|| -> Result<()> {
+                if held.internal != Access::Full {
+                    let now = t.offered.map_or(Access::Away, |w| if w { Access::Full } else { Access::Read });
+                    t.offer(now.and(held.internal), lang)?;
+                }
+                if held.card != Access::Full {
+                    let now = t.card.map_or(Access::Away, |w| if w { Access::Full } else { Access::Read });
+                    t.offer_card(now.and(held.card), writers, lang)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = taken {
+                skyward_sys::kmsg(&format!("file transfer kept a storage the work needs: {e:#}"))?;
+                self.app.report(&skyward_ui::fmt::transfer_kept(lang, &format!("{e:#}")), now);
+                return Ok(false);
+            }
+        }
+        if held != Taken::default() {
+            skyward_sys::kmsg(&format!("file transfer gives up {:?} for the work", held))?;
+        }
+        self.held = held;
+        Ok(true)
+    }
+
+    /// Leave the recovery for `target`: file transfer lets the card go, and
+    /// what was written to the card or a USB drive goes out to it, its
+    /// filesystem read-only, so that it is left clean; then the phone
+    /// restarts or powers off as asked.
+    fn leave_for(&mut self, target: Target) -> Result<()> {
+        self.let_removables_rest()?;
+        power(target)
+    }
+
+    /// Let the card and a USB drive rest: taken from file transfer, the
+    /// file manager's holds let go, and with nobody else writing, written
+    /// out and read-only. What stays writable is told in the log.
+    fn let_removables_rest(&mut self) -> Result<()> {
+        let lang = self.app.state.lang;
+        if let Some(t) = &mut self.transfer
+            && let Err(e) = t.offer_card(Access::Away, &self.sd_card.writers, lang)
+        {
+            skyward_sys::kmsg(&format!("file transfer and the card as the phone leaves the recovery: {e:#}"))?;
+            t.drop_card_now();
+        }
+        self.job_leases.clear();
+        for r in [&self.sd_card, &self.usb_drive] {
+            let before = r.writers.standing();
+            if !before.shown {
+                continue;
+            }
+            match r.writers.settle() {
+                Ok(()) if r.writers.standing().writers.is_empty() => skyward_sys::kmsg(&format!("the {} is read-only, written out, as the phone leaves the recovery", r.what()))?,
+                Ok(()) => skyward_sys::kmsg(&format!("the {} stays writable as the phone leaves the recovery: {:?} write to it", r.what(), r.writers.standing().writers))?,
+                Err(e) => skyward_sys::kmsg(&format!("the {} could not be let rest as the phone leaves the recovery: {e:#}", r.what()))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmount the card, or the USB drive, for it to be taken out, as the
+    /// mount page asked: file transfer lets the card go first, waiting for
+    /// what the computer had under way in it to end, and nothing of
+    /// Skyward's own may be reading or writing it (a USB drive, which file
+    /// transfer does not offer, waits for no backup, restore or check to be
+    /// under way). Ejected, the page says it can be taken out; where it
+    /// could not be, why, and it stays as it was.
+    fn eject(&mut self, place: Place, now: u64) -> Result<Vec<Effect>> {
+        let lang = self.app.state.lang;
+        let card = place != Place::UsbDrive;
+        let (what, at) = if card { ("card", SD_CARD) } else { ("USB drive", USB_DRIVE) };
+        skyward_sys::kmsg(&format!("ejecting the {what}, as its page asked"))?;
+        let device = skyward_block::mount::visible(Path::new(at))?.map(|v| v.device);
+        let busy = if card { self.held.card != Access::Full } else { self.backuper.is_some() };
+        let ejected = (|| -> Result<()> {
+            ensure!(!busy, "a backup, a restore or a check has the {what}");
+            if card && let Some(t) = &mut self.transfer {
+                t.offer_card(Access::Away, &self.sd_card.writers, lang).context("file transfer did not let the card go")?;
+            }
+            if card { self.sd_card.writers.eject() } else { self.usb_drive.writers.eject() }
+        })();
+        match ejected {
+            Ok(()) => {
+                if card { self.sd_card.ejected()? } else { self.usb_drive.ejected()? }
+                skyward_sys::kmsg(&format!("the {what} is ejected and can be taken out"))?;
+                // Ejected, the place is safe to take out (dev8.3).
+                self.app.place_now(place, PlaceNow::Ejected);
+                Ok(self.app.ejected(place, Ok(()), now))
+            }
+            Err(e) => {
+                let mut why = format!("{e:#}");
+                // A filesystem that cannot be unmounted is held by the
+                // programs that have files of it open.
+                if let Some(device) = device
+                    && let Ok(held) = skyward_block::mount::holding(device)
+                    && !held.is_empty()
+                {
+                    let by: Vec<String> = held.iter().map(|(pid, name)| format!("{name} ({pid})")).collect();
+                    why = format!("{why}; files of it are open in {}", by.join(", "));
+                }
+                skyward_sys::kmsg(&format!("the {what} was not ejected, and stays as it was: {why}"))?;
+                Ok(self.app.ejected(place, Err(why), now))
+            }
+        }
+    }
+
+    /// Who writes to `place`, where it is a USB drive or the card.
+    fn writers_of(&self, place: Place) -> Option<Arc<Writers>> {
+        match place {
+            Place::Storage => None,
+            Place::UsbDrive => Some(self.usb_drive.writers.clone()),
+            Place::SdCard => Some(self.sd_card.writers.clone()),
+        }
     }
 
     /// Whether an install may start: none runs, and file transfer has let
@@ -2767,7 +3606,7 @@ impl Pages<'_> {
             self.app.erase_ended(Err(EraseStop::Erased), now);
         } else {
             let steps = chosen.into_iter().map(step).collect();
-            self.eraser = Some(parts_wipe(&mut self.app, steps, &self.cfg.wipe.logs, false, None)?);
+            self.eraser = Some(parts_wipe(&mut self.app, steps, &self.cfg.wipe.logs, &self.cfg.backup.data_skipped, false, None)?);
         }
         Ok(())
     }
@@ -2853,6 +3692,15 @@ impl Pages<'_> {
                 return Ok(());
             }
         };
+        // A move takes the entry away from where it is, a copy only writes
+        // where it goes.
+        let written: Vec<&Path> = match op {
+            FileOp::Copy => vec![Path::new(&into)],
+            FileOp::Move => vec![Path::new(&path), Path::new(&into)],
+        };
+        if !self.write_in(&written, now)? {
+            return Ok(());
+        }
         let (from, to) = (PathBuf::from(&path), PathBuf::from(&into));
         let (task, shown) = match op {
             FileOp::Copy => (filework::Task::Copy { from, into: to, clash, ownership }, FileTask::Copy { path, into }),
@@ -2861,6 +3709,28 @@ impl Pages<'_> {
         self.worker = Some(filework::Worker::start(task)?);
         self.app.file_job_started(shown);
         Ok(())
+    }
+
+    /// Make the removable places `paths` are in writable for the work on
+    /// files about to start, read-only again once it ends; whether it can
+    /// start, the page being told why not.
+    fn write_in(&mut self, paths: &[&Path], now: u64) -> Result<bool> {
+        let places = removable_in(paths, &self.usb_drive.writers, &self.sd_card.writers);
+        match hold(&places, "the file manager") {
+            Ok(leases) => {
+                self.job_leases = leases;
+                Ok(true)
+            }
+            Err(e) => {
+                self.app.report(&format!("{e:#}"), now);
+                Ok(false)
+            }
+        }
+    }
+
+    /// The removable places `paths` are in, for synchronous work on files.
+    fn places_of(&self, paths: &[&Path]) -> Vec<Arc<Writers>> {
+        removable_in(paths, &self.usb_drive.writers, &self.sd_card.writers)
     }
 
     /// Give the data partition's files the labels the installed system's
@@ -2929,6 +3799,14 @@ impl Pages<'_> {
                 return Ok(());
             }
         };
+        // The backup writes where it goes, and reads the data partition and
+        // internal storage it saves: file transfer has neither meanwhile, so
+        // that nothing is written to what is being read (dev8.1).
+        let reads_files = [skyward_backup::Part::Data, skyward_backup::Part::Media].iter().any(|p| parts[skyward_backup::Part::ALL.iter().position(|q| q == p).expect("every part is listed")]);
+        let held = Taken { internal: away_if(place == Place::Storage || reads_files), card: away_if(place == Place::SdCard) };
+        if !self.take_from_transfer(held, now)? {
+            return Ok(());
+        }
         let made = unix_now()?;
         let task = backup::BackupTask {
             parts,
@@ -2937,7 +3815,7 @@ impl Pages<'_> {
             ownership,
             compress,
             verify,
-            remount: (place == Place::UsbDrive).then(|| PathBuf::from(USB_DRIVE)),
+            writers: self.writers_of(place),
             made,
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
@@ -2945,29 +3823,76 @@ impl Pages<'_> {
             efs: self.cfg.backup.efs.clone(),
             skipped: self.cfg.backup.data_skipped.clone(),
         };
-        self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
+        self.backuper = Some(backup::Worker::start(backup::Task::Backup(task)).inspect_err(|_| self.held = Taken::default())?);
         self.app.backup_started(false, place, verify);
         Ok(())
     }
 
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
-    fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
+    fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], mirror: bool, now: u64) -> Result<()> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            return Ok(());
+        }
+        // The backup is only read, from where it is; the data partition
+        // and internal storage are written, which file transfer offers.
+        let into = [skyward_backup::Part::Data, skyward_backup::Part::Media].iter().any(|p| parts[skyward_backup::Part::ALL.iter().position(|q| q == p).expect("every part is listed")]);
+        // What is restored into goes from file transfer; where the backup
+        // is stays to be read, never written, while the restore reads it.
+        let held = Taken {
+            internal: if into { Access::Away } else { read_if(place == Place::Storage) },
+            card: read_if(place == Place::SdCard),
+        };
+        if !self.take_from_transfer(held, now)? {
             return Ok(());
         }
         let task = backup::RestoreTask {
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),
+            system: self.info.os_version.clone(),
             android: self.info.android.clone(),
+            protected: self.cfg.partitions.protected.clone(),
             skipped: self.cfg.backup.data_skipped.clone(),
+            never_restored: self.cfg.backup.never_restored.clone(),
+            media_mirror: mirror,
             detach: detach(self.programs.to_vec()),
         };
-        self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
+        self.backuper = Some(backup::Worker::start(backup::Task::Restore(task)).inspect_err(|_| self.held = Taken::default())?);
         self.app.backup_started(true, place, true);
+        Ok(())
+    }
+
+    /// Check the backup `name` in `place` again, and record how it went in
+    /// its manifest. An install still stopping may yet write; a check
+    /// waits for it.
+    fn check_backup(&mut self, place: Place, name: String, now: u64) -> Result<()> {
+        ensure!(self.backuper.is_none(), "a backup or restore is under way already");
+        if self.installer.is_some() {
+            self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            return Ok(());
+        }
+        let folder = backups_in(place).join(&name);
+        let ownership = match ownership(&folder) {
+            Ok(ownership) => ownership,
+            Err(e) => {
+                self.app.report(&format!("{e:#}"), now);
+                return Ok(());
+            }
+        };
+        // The backup checked stays to be read, never written, by file
+        // transfer; the check's own note of how it went is written under a
+        // lease of its own.
+        let held = Taken { internal: read_if(place == Place::Storage), card: read_if(place == Place::SdCard) };
+        if !self.take_from_transfer(held, now)? {
+            return Ok(());
+        }
+        skyward_sys::kmsg(&format!("checking the backup in {} again, as its page asked", folder.display()))?;
+        let task = backup::CheckTask { folder, ownership, writers: self.writers_of(place) };
+        self.backuper = Some(backup::Worker::start(backup::Task::Check(task)).inspect_err(|_| self.held = Taken::default())?);
+        self.app.check_started(place, name);
         Ok(())
     }
 
@@ -3008,7 +3933,14 @@ impl Pages<'_> {
     /// port goes through "none"; then the slot's partitions come up as at
     /// boot.
     fn enter_recovery(&mut self) -> Result<()> {
-        skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
+        if let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT) {
+            // A port that did not take file transfer is back with adb alone,
+            // and the recovery's pages come up all the same.
+            if self.transfer.is_none() || skyward_sys::usb::mtp() {
+                return Err(e);
+            }
+            self.transfer_not_taken(&e, monotonic_ms())?;
+        }
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         crate::prepare(self.cfg, slot)?;
         self.read_at = Instant::now();
@@ -3018,6 +3950,24 @@ impl Pages<'_> {
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
         }
+        Ok(())
+    }
+
+    /// The port was to offer file transfer and did not take it. Where it
+    /// went back to adb alone, file transfer stops, its switch goes off and
+    /// the page says why; otherwise the page only says what went wrong.
+    fn transfer_not_taken(&mut self, e: &anyhow::Error, now: u64) -> Result<()> {
+        skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
+        if skyward_sys::usb::mtp() {
+            self.app.report(&format!("{e:#}"), now);
+            return Ok(());
+        }
+        if let Some(t) = self.transfer.take()
+            && let Err(stopped) = t.stop(false)
+        {
+            skyward_sys::kmsg(&format!("file transfer did not stop cleanly: {stopped:#}"))?;
+        }
+        self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(self.app.state.lang, &format!("{e:#}")), now);
         Ok(())
     }
 
@@ -3032,8 +3982,7 @@ impl Pages<'_> {
                     if rests
                         && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
                     {
-                        skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-                        self.app.report(&format!("{e:#}"), now);
+                        self.transfer_not_taken(&e, now)?;
                     }
                 }
                 Err(e) => {

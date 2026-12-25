@@ -42,6 +42,32 @@ impl App {
         self.state.mount_failure = Some(failure);
         self.refresh();
     }
+
+    /// The runtime ejected the card or the USB drive at `place`, or could
+    /// not: ejected, it is not shown until it is taken out and put in
+    /// again, and the page says it can be taken out; not, the page says
+    /// why, and it stays as it was.
+    pub fn ejected(&mut self, place: Place, ejected: Result<(), String>, now: u64) -> Vec<Effect> {
+        let l = self.state.lang;
+        match ejected {
+            Ok(()) => {
+                self.state.eject_failure = None;
+                let (fx, said) = match place {
+                    Place::UsbDrive => (self.set_usb_drive(Some(UsbDrive::Ejected)), texts::usb_drive::EJECTED),
+                    _ => (self.set_sd_card(Some(UsbDrive::Ejected)), texts::sd_card::EJECTED),
+                };
+                self.say(l.pick(said), now);
+                self.refresh();
+                fx
+            }
+            Err(why) => {
+                self.say(&fmt::not_ejected(l, place, &why), now);
+                self.state.eject_failure = Some((place, why));
+                self.refresh();
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +176,85 @@ mod tests {
         assert_eq!(app.deadline(1000), Some(TOAST_MS));
         app.tick(TOAST_MS);
         assert_eq!(app.deadline(TOAST_MS), app.idle_due());
+    }
+
+    // dev8: the card is ejected from the mount page before it is taken out.
+    #[test]
+    fn the_card_is_ejected_from_the_mount_page_and_stays_as_it_was_where_it_cannot_be() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.lang = Lang::En;
+        app.state.card_slot = true;
+        app.set_sd_card(Some(UsbDrive::Shown));
+        tap(&mut app, &f, &i, Action::Open(Screen::Mount));
+        app.set_mounts(Ok(Vec::new()));
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Eject(Place::SdCard)), "the card shown can be ejected");
+        assert_eq!(tap(&mut app, &f, &i, Action::Eject(Place::SdCard)), vec![Effect::Eject(Place::SdCard)]);
+        // Not ejected: the page says why, and the card stays.
+        assert!(app.ejected(Place::SdCard, Err("the file manager writes to the card".into()), 0).is_empty());
+        assert_eq!(app.state.sd_card, Some(UsbDrive::Shown));
+        assert!(app.state.place_open(Place::SdCard));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Couldn't eject the microSD card: the file manager writes to the card"));
+        assert_eq!(app.state.eject_failure, Some((Place::SdCard, "the file manager writes to the card".into())), "a footnote says why");
+        // Trying again clears it; ejected, it can be taken out.
+        assert_eq!(app.act(Action::Eject(Place::SdCard), 0), vec![Effect::Eject(Place::SdCard)]);
+        assert_eq!(app.state.eject_failure, None);
+        app.ejected(Place::SdCard, Ok(()), 0);
+        assert_eq!(app.state.sd_card, Some(UsbDrive::Ejected));
+        assert!(!app.state.place_open(Place::SdCard), "nothing of it can be read or written");
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Ejected — you can take it out"));
+        assert!(app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Eject(Place::SdCard)), "nothing to eject");
+        // Taken out and put in again, it is shown and can be ejected again.
+        app.set_sd_card(None);
+        assert!(app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Eject(Place::SdCard)));
+        app.set_sd_card(Some(UsbDrive::Shown));
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Eject(Place::SdCard)));
+    }
+
+    #[test]
+    fn a_card_ejected_is_neither_chosen_from_nor_backed_up_to() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Choose(Place::SdCard), W, H, PPD);
+        app.state.card_slot = true;
+        app.set_sd_card(Some(UsbDrive::Ejected));
+        assert!(!app.state.place_open(Place::SdCard));
+        assert_eq!(app.arrive(), Vec::new(), "nothing of it is read");
+        assert!(app.frame(&f, &i).hits.iter().all(|h| !matches!(h.action, Action::ChooseEntry(_))), "no entries listed");
+        let found = app.find_backups();
+        assert_eq!(found, Effect::FindBackups { storage: false, usb: false, card: false }, "no backups looked for on it");
+    }
+
+    // dev8.1 (answer В3): a USB drive is ejected from the mount page as the
+    // card is, each with a section of its own, and a failure is told under
+    // the one that failed.
+    #[test]
+    fn a_usb_drive_is_ejected_from_the_mount_page_beside_the_card() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.lang = Lang::En;
+        app.state.card_slot = true;
+        app.set_sd_card(Some(UsbDrive::Shown));
+        tap(&mut app, &f, &i, Action::Open(Screen::Mount));
+        app.set_mounts(Ok(Vec::new()));
+        assert!(app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Eject(Place::UsbDrive)), "no drive, no section for it");
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        let hits: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert!(hits.contains(&Action::Eject(Place::UsbDrive)) && hits.contains(&Action::Eject(Place::SdCard)), "{hits:?}");
+        assert_eq!(tap(&mut app, &f, &i, Action::Eject(Place::UsbDrive)), vec![Effect::Eject(Place::UsbDrive)]);
+        assert!(app.ejected(Place::UsbDrive, Err("the file manager writes to the USB drive".into()), 0).is_empty());
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Couldn't eject the USB drive: the file manager writes to the USB drive"));
+        assert_eq!(app.state.eject_failure, Some((Place::UsbDrive, "the file manager writes to the USB drive".into())));
+        assert_eq!((app.state.usb_drive.clone(), app.state.sd_card.clone()), (Some(UsbDrive::Shown), Some(UsbDrive::Shown)), "both stay");
+        app.ejected(Place::UsbDrive, Ok(()), 0);
+        assert_eq!(app.state.usb_drive, Some(UsbDrive::Ejected));
+        assert_eq!(app.state.sd_card, Some(UsbDrive::Shown), "the card is not touched");
+        assert!(!app.state.place_open(Place::UsbDrive));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("Ejected — you can unplug it"));
+        let hits: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert!(!hits.contains(&Action::Eject(Place::UsbDrive)) && hits.contains(&Action::Eject(Place::SdCard)), "{hits:?}");
+        assert_eq!(app.find_backups(), Effect::FindBackups { storage: false, usb: false, card: true }, "no backups looked for on it");
+        app.set_usb_drive(None);
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Eject(Place::UsbDrive)), "plugged in again, it can be ejected again");
     }
 }

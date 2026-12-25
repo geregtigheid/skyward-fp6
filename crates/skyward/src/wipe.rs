@@ -111,12 +111,22 @@ pub enum Step {
     Logs,
     /// The updates the system downloaded.
     Updates,
+    /// The users' own files in internal storage, the apps' folders, the
+    /// shared obb folder and Skyward's folder with its backups left.
+    MediaKept,
+    /// All the data partition holds but its keys, the secure world's and
+    /// the biometrics', the second system, the users' own files and the
+    /// backups: the apps' data and their folders in internal storage, and
+    /// the system's settings. The folders a key of their own begins in stay,
+    /// emptied.
+    DataKeepingKeys,
 }
 
 impl Step {
-    /// Whether the part is found only in folders users' own keys lock.
+    /// Whether the part is found only in folders users' own keys lock: by
+    /// name, which their keys show.
     fn needs_users(self) -> bool {
-        matches!(self, Step::AppData | Step::AppCaches)
+        matches!(self, Step::AppData | Step::AppCaches | Step::MediaKept | Step::DataKeepingKeys)
     }
 }
 
@@ -258,13 +268,16 @@ pub struct Parts {
     /// The filesystem the cache partition is made afresh as, where the
     /// system asked for one.
     reformat: Option<String>,
+    /// What of the data partition the phone's own secure world keeps in
+    /// step, which keeping the keys keeps too.
+    tee: Vec<String>,
 }
 
 /// Find the parts to erase on their own, in the order given: the cache
 /// partition only where the phone has one, made afresh as `reformat` where
 /// the system asked for that filesystem. `logs` are the phone's own log
 /// folders in the data partition.
-pub fn parts(steps: Vec<Step>, logs: &[String], reformat: Option<String>) -> Result<Parts, Stop> {
+pub fn parts(steps: Vec<Step>, logs: &[String], tee: &[String], reformat: Option<String>) -> Result<Parts, Stop> {
     assert!(
         steps.iter().all(|s| !matches!(s, Step::Data | Step::Metadata)),
         "the data partition and /metadata are erased whole only by a factory reset, not {steps:?}"
@@ -273,7 +286,7 @@ pub fn parts(steps: Vec<Step>, logs: &[String], reformat: Option<String>) -> Res
         false => None,
         true => Some(cache().map_err(failed(Step::Cache))?.ok_or(Stop::Refused(Refusal::NoCache))?),
     };
-    Ok(Parts { steps, cache, logs: logs.iter().map(PathBuf::from).collect(), reformat })
+    Ok(Parts { steps, cache, logs: logs.iter().map(PathBuf::from).collect(), reformat, tee: tee.to_vec() })
 }
 
 impl Parts {
@@ -314,6 +327,19 @@ impl Parts {
                 Step::Art => clear_files(&ART_CACHES.map(PathBuf::from), tell),
                 Step::Logs => users.logs(&self.logs).and_then(|folders| clear_files(&folders, tell)),
                 Step::Updates => clear_files(&[PathBuf::from(UPDATES)], tell),
+                Step::MediaKept => {
+                    let left = skyward_backup::layout::media_wipe_left();
+                    skyward_backup::archive::clear(&users.storage, &left, &[], &mut |_| {}).map(|done| {
+                        let _ = skyward_sys::kmsg(&format!("internal storage's users' files erased: {} entries, {} bytes", done.entries, done.bytes));
+                    })
+                }
+                Step::DataKeepingKeys => {
+                    use skyward_backup::layout;
+                    let left = layout::preserve_keys_left(&self.tee);
+                    skyward_backup::archive::clear(Path::new(DATA), &left, &layout::APPS_SHARED_FOLDERS, &mut |_| {}).map(|done| {
+                        let _ = skyward_sys::kmsg(&format!("the data partition erased but for its keys: {} entries, {} bytes", done.entries, done.bytes));
+                    })
+                }
                 Step::Cache => {
                     let cache = self.cache.as_ref().expect("the cache partition was found as the parts were");
                     remake_cache(cache, self.reformat.as_deref().unwrap_or(&cache.filesystem))

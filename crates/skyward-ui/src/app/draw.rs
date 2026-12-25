@@ -12,7 +12,7 @@ impl App {
         let battery = info.battery.as_ref();
         Bar {
             clock,
-            battery: battery.map(|b| (b.level, b.charging().then_some(if b.quick { Bolt::Quick } else { Bolt::Charging }))),
+            battery: battery.map(|b| (b.level, b.charging().then_some(if fmt::fast(b) { Bolt::Quick } else { Bolt::Charging }))),
             wlan: self.wlan_mark(),
             data: match self.state.data {
                 Data::Erased => None,
@@ -34,6 +34,7 @@ impl App {
     /// [`App::frame`], drawing of a page rendered anew only its columns
     /// from the left edge to `wide`.
     fn render(&mut self, f: &Fonts, info: &DeviceInfo, wide: u32) -> &Frame {
+        self.mend();
         if self.frame.is_some() && !self.stale.is_empty() {
             let t = self.theme();
             let screen = self.screen();
@@ -165,6 +166,11 @@ impl App {
     /// while a cable has just gone in, both as dark as the content stands
     /// as the panel goes off or comes up.
     pub fn compose(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
+        if self.starting {
+            self.compose_starting(out, f);
+            out.dim(self.curtain.level(now));
+            return;
+        }
         let charge = self.charging.as_ref().map_or(0.0, |c| c.shown.level(now));
         if charge < 1.0 {
             self.compose_page(out, f, info, clock, now);
@@ -173,6 +179,44 @@ impl App {
             self.compose_charging(out, f, info, charge, now);
         }
         out.dim(self.curtain.level(now));
+    }
+
+    /// While the recovery starts, its touchscreen still to come: its name
+    /// and that it is starting, with nothing to touch (dev8.3). The pages
+    /// show once they can be used.
+    fn compose_starting(&mut self, out: &mut Canvas, f: &Fonts) {
+        let t = self.theme();
+        let m = &t.m;
+        let (w, h) = (out.w as f32, out.h as f32);
+        out.fill_rect(0.0, 0.0, w, h, t.pal.bg);
+        let name = "Skyward";
+        let top = (h * 0.42).round();
+        let name_w = out.text_width(&f.title, name, m.title_px);
+        out.text_top(&f.title, name, ((w - name_w) / 2.0).round(), top, m.title_px, t.pal.text, None);
+        let said = self.state.lang.pick(texts::boot::STARTING);
+        let said_w = out.text_width(&f.body, said, m.sub_px).min(w - 2.0 * m.margin);
+        out.text_top(&f.body, said, ((w - said_w) / 2.0).round(), top + m.title_px * 1.6, m.sub_px, t.pal.info, Some(w - 2.0 * m.margin));
+    }
+
+    /// Whether the recovery is still starting, the pages not to be used yet
+    /// (dev8.3).
+    pub fn starting(&self) -> bool {
+        self.starting
+    }
+
+    /// The recovery is starting: the screen says so until
+    /// [`App::started`] (dev8.3).
+    pub fn set_starting(&mut self) {
+        self.starting = true;
+        self.dirty = true;
+    }
+
+    /// The pages are to be used now: the touchscreen came up, or will not
+    /// (dev8.3).
+    pub fn started(&mut self) {
+        if std::mem::take(&mut self.starting) {
+            self.refresh();
+        }
     }
 
     /// The charging screen, `level` of the way over the page drawn on `out`.
@@ -264,10 +308,21 @@ impl App {
         }
         // The row a finger holds, drawn once more as held down when it
         // starts darkening, and only that row: a finger that moves on
-        // before then never waits for it.
+        // before then never waits for it. The page may have been drawn
+        // anew since the finger landed, a row ticked or a reading changed,
+        // holding only the rows on screen: a row it no longer has is let
+        // go, and one cut by an edge of the screen has the rest of its rows
+        // drawn before it is copied out whole.
+        if let Some(press) = self.row_press.filter(|p| now >= p.rise && self.row_art.is_none())
+            && !self.frame.as_ref().is_some_and(|fr| fr.hits.iter().any(|h| h.rect == press.rect))
+        {
+            self.row_press = None;
+        }
         if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
+            let (x, y, w, h) = row_part(press.rect, &self.frame.as_ref().expect("rendered above").canvas);
+            self.draw_cols(f, info, self.w);
+            self.draw_rows(f, info, y as f32, (y + h) as f32);
             let page = &self.frame.as_ref().expect("rendered above").canvas;
-            let (x, y, w, h) = row_part(press.rect, page);
             let pressed = t.pressed();
             let band = Band { rows: (y, y + h), cols: (x, x + w) };
             let cx = Ctx { t: &pressed, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
@@ -609,6 +664,7 @@ impl App {
         self.glow = None;
         self.row_press = None;
         self.row_art = None;
+        self.chosen = None;
         let hero = self.screen() == Screen::About;
         self.title = title_fade(hero);
         self.bar = bar_fade(hero);
@@ -648,8 +704,30 @@ impl App {
     }
 
     pub(super) fn say(&mut self, text: &str, now: u64) {
+        self.drop_telling(text);
         self.toast = Some((text.to_string(), now + TOAST_MS));
         self.dirty = true;
+    }
+
+    /// A warning being told that something else is said over is not told
+    /// yet, and is told again after (dev8.3).
+    fn drop_telling(&mut self, text: &str) {
+        if self.telling.as_ref().is_some_and(|(_, told, _)| told != text) {
+            self.telling = None;
+        }
+    }
+
+    /// Say `text`, long, for as long as it takes to read (dev8.2): the key
+    /// hints and warnings of what may not be on a card.
+    pub(super) fn say_long(&mut self, text: &str, now: u64) {
+        self.drop_telling(text);
+        self.toast = Some((text.to_string(), now + reading_ms(text)));
+        self.dirty = true;
+    }
+
+    /// Tell the user `text` for as long as it takes to read.
+    pub fn report_long(&mut self, text: &str, now: u64) {
+        self.say_long(text, now);
     }
 }
 
@@ -658,6 +736,43 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use skyward_info::Charge;
+
+    /// dev8.2: the power key's hints and the warnings of what may not be on
+    /// a card show whole in every language, no line wider than the screen
+    /// and the message on it top to bottom, for as long as they take to
+    /// read.
+    #[test]
+    fn the_long_messages_show_whole_and_long_enough_in_every_language() {
+        let f = fonts();
+        let app = App::new(Screen::Home, W, H, PPD);
+        let t = app.theme();
+        let m = &t.m;
+        let c = Canvas::new(W, H);
+        let (side, line_h) = (m.dp(20.0), m.dp(44.0));
+        let room = m.w as f32 - m.margin * 2.0 - side * 2.0;
+        for l in Lang::ALL {
+            let mut texts_of: Vec<String> = [fmt::PowerHint::Hold, fmt::PowerHint::Choose, fmt::PowerHint::Swipe].into_iter().map(|h| fmt::power_hint(l, h).to_string()).collect();
+            let why = "make it read-only: Device or resource busy (os error 16)";
+            for place in [Place::SdCard, Place::UsbDrive] {
+                texts_of.push(fmt::rest_failed(l, place, true, why));
+                texts_of.push(fmt::rest_failed(l, place, false, why));
+            }
+            for text in texts_of {
+                let lines = widgets::wrap(&c, &f.heading, &text, m.sub_px, room);
+                assert_eq!(lines.concat().chars().filter(|c| !c.is_whitespace()).count(), text.chars().filter(|c| !c.is_whitespace()).count(), "{l:?}: nothing dropped: {text}");
+                // A closing mark may hang past the line's end, as the wrap
+                // keeps it with its word; the message with its sides still
+                // lies on the screen.
+                for line in &lines {
+                    assert!(c.text_width(&f.heading, line, m.sub_px) + side * 2.0 <= m.w as f32, "{l:?}: a line wider than the screen: {line}");
+                }
+                let h = line_h + m.sub_pitch * lines.len().saturating_sub(1) as f32;
+                let top = m.h as f32 - m.dp(120.0) - (h - line_h);
+                assert!(top > widgets::bar_bottom(&t) && top + h <= m.h as f32, "{l:?}: {} lines off the screen: {text}", lines.len());
+                assert!(reading_ms(&text) >= 1500 + 50 * text.chars().count() as u64 || reading_ms(&text) == 12_000, "{l:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_page_drawn_a_band_at_a_time_is_the_page_drawn_whole() {
@@ -811,7 +926,10 @@ mod tests {
         let mut app = App::new(Screen::Home, W, H, PPD);
         let bar = app.bar("12:00", &i);
         assert_eq!((bar.slot, bar.temp, bar.battery), (Some("B"), Some(352), Some((64, Some(Bolt::Charging)))), "the temperature to the tenth");
-        let quick = DeviceInfo { battery: Some(skyward_info::Battery { quick: true, ..battery_at(64, Charge::Charging) }), ..info() };
+        let fast = Some(skyward_info::ChargePower { tenths: 52, speed: skyward_info::Speed::Fast });
+        let quick = DeviceInfo { battery: Some(skyward_info::Battery { power: fast, ..battery_at(64, Charge::Charging) }), ..info() };
+        let xiaomi = DeviceInfo { battery: Some(skyward_info::Battery { quick: true, ..battery_at(64, Charge::Charging) }), ..info() };
+        assert_eq!(app.bar("12:00", &xiaomi).battery, Some((64, Some(Bolt::Charging))), "the quick flag of Xiaomi's phones is not what decides");
         assert_eq!(app.bar("12:00", &quick).battery, Some((64, Some(Bolt::Quick))), "a quick charger draws the stock bar's quick bolt");
         let out = DeviceInfo { battery: Some(battery_at(64, Charge::Discharging)), ..info() };
         assert_eq!(app.bar("12:00", &out).battery, Some((64, None)), "no bolt with the cable out");
@@ -892,5 +1010,207 @@ mod tests {
         app.compose(&mut screen, &f, &i, "12:00", 4500);
         assert!(app.morph.is_none());
         assert_eq!(top(&screen), Some(home.ceil()));
+    }
+
+    // The FP6's panel: 1116 × 2484 at 480 dpi.
+    const FP6: (u32, u32, f32) = (1116, 2484, 3.0);
+
+    /// The classic wipe page on the FP6's panel, at rest, scrolled `to`.
+    fn fp6_wipe(f: &Fonts, i: &DeviceInfo) -> App {
+        let (w, h, ppd) = FP6;
+        let mut app = App::new(Screen::Home, w, h, ppd);
+        app.frame(f, i);
+        app.act(Action::Open(Screen::WipeModes), 0);
+        app.act(Action::WipeMode(false), 0);
+        assert_eq!(app.screen(), Screen::Wipe);
+        app.compose(&mut Canvas::new(w, h), f, i, "12:00", 5000);
+        app
+    }
+
+    /// Where the row doing `action` lies on the page.
+    fn row_of(app: &mut App, f: &Fonts, i: &DeviceInfo, action: Action) -> Rect {
+        app.frame(f, i).hits.iter().find(|h| h.action == action).expect("a row of the page").rect
+    }
+
+    /// The page scrolled to `scroll` and, as a row ticked does, drawn anew:
+    /// only the rows on screen drawn.
+    fn drawn_anew_at(app: &mut App, f: &Fonts, i: &DeviceInfo, scroll: f32) {
+        app.top_mut().1 = scroll;
+        app.refresh();
+        app.frame(f, i);
+        assert_eq!(app.top().1, scroll, "the page goes that far");
+    }
+
+    // On the FP6 the recovery stopped (SIGABRT, "the part cropped lies in
+    // what is held") when the logs row, cut by the foot of the screen, was
+    // held down right after another row was ticked: the page drawn anew
+    // held only the rows on screen, and the row held down was cropped
+    // whole from it.
+    #[test]
+    fn a_row_cut_by_the_foot_of_the_screen_held_right_after_a_tick_darkens_whole() {
+        let (f, i) = (fonts(), info());
+        let (w, h, _) = FP6;
+        let mut app = fp6_wipe(&f, &i);
+        let logs = row_of(&mut app, &f, &i, Action::WipeItem(Wipe::Logs));
+        let scroll = logs.y + logs.h / 2.0 - h as f32;
+        assert!(scroll > 0.0 && scroll <= app.max_scroll(), "the page scrolls for the row to be cut: {scroll}");
+        drawn_anew_at(&mut app, &f, &i, scroll);
+        // A row above it ticked: the page is drawn anew.
+        let art = row_of(&mut app, &f, &i, Action::WipeItem(Wipe::Art));
+        let at = |r: Rect| (w as f32 * 0.5, r.y + r.h / 2.0 - scroll);
+        let (x, y) = at(art);
+        app.touch(Touch::Down(x, y), &f, 6000);
+        app.touch(Touch::Up, &f, 6040);
+        assert!(app.state.wipe[WIPES.iter().position(|&p| p == Wipe::Art).unwrap()], "ticked");
+        let mut c = Canvas::new(w, h);
+        app.compose(&mut c, &f, &i, "12:00", 6050);
+        let held = app.frame.as_ref().unwrap().canvas.held();
+        assert!(held.end < (logs.y + logs.h).ceil() as u32, "drawn anew, the page holds only what shows: {held:?}");
+        // At once the logs row is held down where it shows.
+        let y = (logs.y - scroll + h as f32) / 2.0;
+        app.touch(Touch::Down(x, y), &f, 6060);
+        let rise = 6060 + ROW_PRESS_DELAY_MS;
+        app.compose(&mut c, &f, &i, "12:00", rise + 30);
+        assert!(app.row_art.is_some(), "the row is drawn held down");
+        let ink = grey_at(&c, w as f32 * 0.6, y);
+        app.compose(&mut c, &f, &i, "12:00", rise + 400);
+        assert!(grey_at(&c, w as f32 * 0.6, y) < ink || ink < 255, "it darkens");
+        app.touch(Touch::Up, &f, rise + 410);
+        assert!(app.state.wipe[WIPES.iter().position(|&p| p == Wipe::Logs).unwrap()], "and the tap ticks it");
+        app.compose(&mut c, &f, &i, "12:00", rise + 2000);
+    }
+
+    #[test]
+    fn a_row_cut_by_the_top_of_the_screen_held_on_a_page_drawn_anew_darkens_whole() {
+        let (f, i) = (fonts(), info());
+        let (w, h, _) = FP6;
+        let mut app = fp6_wipe(&f, &i);
+        let t = app.theme();
+        // A row whose top half has gone up under the bar.
+        let bar = widgets::bar_bottom(&t);
+        let max = app.max_scroll();
+        let (row, scroll) = app
+            .frame(&f, &i)
+            .hits
+            .iter()
+            .filter(|h| matches!(h.action, Action::WipeItem(_)))
+            .map(|h| (h.rect, h.rect.y + (h.rect.h - bar) / 2.0))
+            .find(|&(r, s)| s > r.y && s <= max)
+            .expect("a row taller than the bar, which the page scrolls to cut at the top");
+        drawn_anew_at(&mut app, &f, &i, scroll);
+        let mut c = Canvas::new(w, h);
+        app.compose(&mut c, &f, &i, "12:00", 6000);
+        assert!(app.frame.as_ref().unwrap().canvas.held().start > row.y as u32, "the row's top is not drawn");
+        // Held just under the bar, where the rest of it shows.
+        let y = bar + (row.h - bar) / 4.0;
+        app.touch(Touch::Down(w as f32 * 0.5, y), &f, 6010);
+        app.compose(&mut c, &f, &i, "12:00", 6010 + ROW_PRESS_DELAY_MS + 30);
+        assert!(app.row_art.is_some(), "the row is drawn held down");
+        app.touch(Touch::Up, &f, 6200);
+        app.compose(&mut c, &f, &i, "12:00", 7000);
+    }
+
+    // Rows ticked fast down the page, as on the FP6, each held down as the
+    // page is drawn anew for the one before: nothing stops the pages.
+    #[test]
+    fn rows_ticked_fast_one_after_another_down_a_scrolled_page_all_tick() {
+        let (f, i) = (fonts(), info());
+        let (w, h, _) = FP6;
+        for step in [0u64, 15, 40, 95, 130, 250] {
+            let mut app = fp6_wipe(&f, &i);
+            let logs = row_of(&mut app, &f, &i, Action::WipeItem(Wipe::Logs));
+            let scroll = logs.y + logs.h * 0.7 - h as f32;
+            drawn_anew_at(&mut app, &f, &i, scroll);
+            let mut c = Canvas::new(w, h);
+            let mut now = 6000;
+            let parts = [Wipe::SystemCaches, Wipe::AppCaches, Wipe::Media, Wipe::AppData, Wipe::Art, Wipe::Logs];
+            for part in parts {
+                let r = row_of(&mut app, &f, &i, Action::WipeItem(part));
+                let top = (r.y - scroll).max(0.0);
+                let bottom = (r.y + r.h - scroll).min(h as f32);
+                let (x, y) = (w as f32 * 0.5, (top + bottom) / 2.0);
+                app.touch(Touch::Down(x, y), &f, now);
+                for k in 0..=4 {
+                    app.compose(&mut c, &f, &i, "12:00", now + k * step / 4 + k * 8);
+                }
+                now += step + 40;
+                app.touch(Touch::Up, &f, now);
+                app.compose(&mut c, &f, &i, "12:00", now + 8);
+                now += 20;
+            }
+            for part in parts {
+                assert!(app.state.wipe[WIPES.iter().position(|&p| p == part).unwrap()], "{part:?} ticked, {step} ms a press");
+            }
+        }
+    }
+
+    // A row held down as the page it is on goes: the page come to shows
+    // nothing held, and nothing is cropped from a page that is not shown.
+    #[test]
+    fn a_row_held_as_the_page_goes_back_leaves_nothing_held_behind() {
+        let (f, i) = (fonts(), info());
+        let (w, h, _) = FP6;
+        let mut app = fp6_wipe(&f, &i);
+        let logs = row_of(&mut app, &f, &i, Action::WipeItem(Wipe::Logs));
+        let scroll = logs.y + logs.h / 2.0 - h as f32;
+        drawn_anew_at(&mut app, &f, &i, scroll);
+        let mut c = Canvas::new(w, h);
+        app.touch(Touch::Down(w as f32 * 0.5, h as f32 - 10.0), &f, 6000);
+        app.compose(&mut c, &f, &i, "12:00", 6000 + ROW_PRESS_DELAY_MS + 10);
+        // The back key, then the page under it, at once.
+        press(&mut app, Key::Back, 6150);
+        for k in 0..60 {
+            app.compose(&mut c, &f, &i, "12:00", 6150 + k * 8);
+        }
+        app.touch(Touch::Up, &f, 6700);
+        app.compose(&mut c, &f, &i, "12:00", 8000);
+        assert_eq!(app.screen(), Screen::WipeModes);
+        assert!(app.row_press.is_none() && app.row_art.is_none());
+    }
+
+    // A row held as a reading changes the page under it (here a card
+    // telling of a low battery comes in above it): the row the finger
+    // landed on has moved, and the page shows nothing held where it was.
+    #[test]
+    fn a_row_held_as_the_page_changes_under_it_is_let_go() {
+        let f = fonts();
+        let (plain, low) = (info(), DeviceInfo { battery: Some(battery_at(10, Charge::Discharging)), ..info() });
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        let mut c = Canvas::new(W, H);
+        app.compose(&mut c, &f, &plain, "12:00", 0);
+        let row = app.frame(&f, &plain).hits.iter().find(|h| h.action == Action::Open(Screen::Install)).expect("an install row").rect;
+        let (x, y) = (W as f32 * 0.6, row.y + row.h / 2.0);
+        app.touch(Touch::Down(x, y), &f, 1000);
+        app.refresh();
+        app.compose(&mut c, &f, &low, "12:00", 1000 + ROW_PRESS_DELAY_MS + 30);
+        let moved = app.frame(&f, &low).hits.iter().find(|h| h.action == Action::Open(Screen::Install)).expect("an install row").rect;
+        assert!(moved.y > row.y, "the card pushed the row down");
+        assert!(app.row_press.is_none() && app.row_art.is_none(), "a row no longer there is not drawn held");
+        app.touch(Touch::Up, &f, 1200);
+        app.compose(&mut c, &f, &low, "12:00", 2000);
+    }
+
+    /// dev8.3: while the recovery starts, its touchscreen still to come,
+    /// the screen says so and neither a touch nor a key does anything; once
+    /// started the home page shows and answers as before.
+    #[test]
+    fn while_the_recovery_starts_nothing_answers_and_then_the_page_does() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.set_starting();
+        assert!(app.starting());
+        let mut out = Canvas::new(W, H);
+        app.compose(&mut out, &f, &i, "12:00", 0);
+        assert!(darkest(&out, Rect::new(0.0, H as f32 * 0.42, W as f32, PPD * 40.0)) < 128, "its name is drawn mid-screen");
+        let search = spot(&mut app, &f, &i, Action::Open(Screen::Search));
+        assert!(app.touch(Touch::Down(search.0, search.1), &f, 10).is_empty());
+        assert!(app.touch(Touch::Up, &f, 20).is_empty());
+        assert!(app.key(Key::VolumeDown, 30).is_empty() && app.key_up(Key::VolumeDown, 40).is_empty());
+        assert!(app.key(Key::Power, 50).is_empty() && app.key_up(Key::Power, 4_000).is_empty());
+        assert_eq!((app.screen(), app.display_on), (Screen::Home, true), "nothing opened, and the screen stays lit");
+        app.started();
+        assert!(!app.starting());
+        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Restore)), vec![Effect::FindBackups { storage: false, usb: false, card: false }]);
+        assert_eq!(app.screen(), Screen::Restore);
     }
 }

@@ -13,6 +13,8 @@ mod backup;
 mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
+#[cfg(any(target_os = "android", test))]
+mod fingers;
 #[cfg(target_os = "android")]
 mod haptics;
 #[cfg(target_os = "android")]
@@ -96,6 +98,10 @@ enum Cmd {
     },
     /// Tell what a package or image is, the way the installer reads it.
     Identify { file: PathBuf },
+    /// Tell, for each file, whether the kernel checks it with fs-verity and
+    /// how: what a restore of the data partition is to put back.
+    #[cfg(target_os = "android")]
+    Verity { files: Vec<PathBuf> },
     /// Discard all a block device holds and write zeros over its start, as
     /// a factory reset erases the data partition.
     #[cfg(target_os = "android")]
@@ -275,6 +281,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Identify { file } => identify(&file),
+        #[cfg(target_os = "android")]
+        Cmd::Verity { files } => {
+            for file in &files {
+                match skyward_backup::archive::verity(file) {
+                    Ok(Some(how)) => println!("verity {how}\t{}", file.display()),
+                    Ok(None) => println!("no verity\t{}", file.display()),
+                    Err(e) => println!("unknown ({e:#})\t{}", file.display()),
+                }
+            }
+            Ok(())
+        }
         Cmd::Mount => {
             let mounts = skyward_vab::mount_partitions(booted_slot()?)?;
             for d in &mounts.damaged {
@@ -519,6 +536,59 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
     skyward_modules::load(&module_folders(cfg)?, names)
 }
 
+/// How loading the modules the configuration loads in the background
+/// stands (dev8.3): none to load, loading, or ended, well or not.
+static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BACKGROUND_NONE);
+const BACKGROUND_NONE: u8 = 0;
+const BACKGROUND_LOADING: u8 = 1;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const BACKGROUND_ENDED: u8 = 2;
+
+/// Whether the configuration loads modules in the background, as for the
+/// FP6's touchscreen, loading still or loaded (dev8.4 review).
+pub fn background_modules() -> bool {
+    BACKGROUND.load(std::sync::atomic::Ordering::SeqCst) != BACKGROUND_NONE
+}
+
+/// Whether modules loaded in the background are loading still: the
+/// touchscreen one of them brings is still to come (dev8.3).
+pub fn background_loading() -> bool {
+    BACKGROUND.load(std::sync::atomic::Ordering::SeqCst) == BACKGROUND_LOADING
+}
+
+/// Load `names` on a thread of its own, the recovery going on meanwhile
+/// (dev8.3). How it went is told in the kernel log; the pages wait for
+/// the touchscreen only while it loads.
+#[cfg(target_os = "android")]
+fn load_in_background(cfg: &DeviceConfig, names: &[String]) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let folders = module_folders(cfg)?;
+    let names = names.to_vec();
+    BACKGROUND.store(BACKGROUND_LOADING, Ordering::SeqCst);
+    let loading = std::thread::Builder::new().name("modules".into()).spawn(move || {
+        match skyward_modules::load(&folders, &names) {
+            Ok(paths) => {
+                for path in paths {
+                    let _ = skyward_sys::kmsg(&format!("loaded {} in the background", path.display()));
+                }
+                let _ = skyward_sys::boot_mark("the modules loaded in the background are in, their devices started");
+            }
+            Err(e) => {
+                let _ = skyward_sys::kmsg(&format!("modules not loaded in the background: {e:#}"));
+            }
+        }
+        BACKGROUND.store(BACKGROUND_ENDED, Ordering::SeqCst);
+    });
+    if let Err(e) = loading {
+        BACKGROUND.store(BACKGROUND_ENDED, Ordering::SeqCst);
+        return Err(e).context("start loading modules in the background");
+    }
+    Ok(())
+}
+
 /// Start the recovery's own logd where it needs libraries of the installed
 /// system, make the phone's firmware reachable to its drivers, mount the
 /// partitions its own programs and drivers use where it mounts them, load
@@ -555,6 +625,19 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         let at = skyward_block::fstab::mount(name)?;
         skyward_sys::kmsg(&format!("{name} is mounted on {}", at.display()))?;
     }
+    // A module whose driver takes long to start its device loads beside
+    // what follows (dev8.3), first, so that nothing failing after it keeps
+    // its device from coming.
+    load_in_background(cfg, &cfg.modules.background)?;
+    // The programs the phone starts early in its boot start here, before
+    // the modules load and the service directories are told of anything:
+    // on the FP6 the audio DSP, which brings the battery the health service
+    // looks for (dev8.3). The rest start below, as they did.
+    let (early, services): (Vec<Started>, Vec<Started>) = services.into_iter().partition(|s| s.service.early);
+    if !early.is_empty() {
+        services::start(&early, secure::libraries()?.as_deref())?;
+        skyward_sys::boot_mark(&format!("{} programs started early", early.len()))?;
+    }
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
@@ -572,7 +655,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // anything registers with it, so both are told of the configuration's
     // programs and of those that use the phone's keys together.
     let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
-    let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
+    let programs = || early.iter().chain(&services).map(|p| &p.service).chain(&key_programs);
     let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
     if !hardware.is_empty() {
         secure::prepare_hardware_directory(&hardware)?;
@@ -610,7 +693,8 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
     keys::start(&steps, &module_folders(cfg)?)?;
-    agree_on_the_notes_key(&registering)
+    agree_on_the_notes_key(&registering)?;
+    skyward_sys::boot_mark("the phone's services are up")
 }
 
 /// How long a file handed over may take to be there once the modules are
@@ -648,6 +732,9 @@ fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
 /// The folder the recovery's own programs load their libraries from.
 #[cfg(target_os = "android")]
 const RECOVERY_LIBRARIES: &str = "/system/lib64";
+
+/// What marks file transfer's function ready for init to bind.
+const MTP_READY: &str = "sys.usb.ffs.mtp.ready";
 
 /// How long logd may take to say it is ready once started.
 #[cfg(target_os = "android")]
@@ -758,17 +845,71 @@ fn recovery() -> Result<()> {
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        // What the recovery writes to standard error, which init drops, is
+        // kept beside it: how long each frame took, which touches were
+        // followed.
+        match skyward_sys::keep_stderr(Path::new(skyward_sys::STDERR_LOG)) {
+            Ok(()) => eprintln!("{} recovery up", skyward_sys::stamp()),
+            Err(e) => skyward_sys::kmsg(&format!("standard error is not kept: {e:#}"))?,
+        }
+        // A panic stops the recovery, which init starts again: what stopped
+        // it goes to the kernel log as well as to standard error.
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = skyward_sys::kmsg(&format!("the recovery stops: {}", info.to_string().replace('\n', " ")));
+            before(info);
+        }));
+        // A recovery that stopped serving file transfer without taking its
+        // readiness back left it set: nothing serves the function until
+        // this one writes its descriptors again, and init is not to bind it
+        // before then.
+        if skyward_sys::prop(MTP_READY).as_deref() == Some("1") {
+            skyward_sys::kmsg("file transfer was left marked ready by the recovery before this one; the mark is taken back")?;
+            skyward_sys::set_prop(MTP_READY, "0")?;
+        }
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
-        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
-            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
+        // A port at "none" already has nothing on it. Where the kernel
+        // unbound the gadget already, as that recovery's function closed,
+        // the functions go without unbinding it again (dev8.3).
+        if let Some(state) = skyward_sys::prop("sys.usb.state").filter(|s| s != "adb" && s != "none") {
+            let bound = skyward_sys::usb::bound()?;
+            let through = skyward_sys::usb::clearing(bound);
+            skyward_sys::kmsg(&format!(
+                "the port was left at {state} by the recovery before this one, its gadget {}; it goes through {through}",
+                if bound { "bound" } else { "unbound already" }
+            ))?;
+            skyward_sys::usb::set(through, std::time::Duration::from_secs(5))?;
         }
         skyward_sys::set_prop("sys.usb.config", "adb")?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
-        let request = message.request();
-        if !request.work.lasts() {
-            bcb::clear(&misc)?;
+        let mut request = message.request();
+        // A restore of Skyward's own that stopped partway keeps the phone
+        // here, its note the word on it: its mark goes back into misc
+        // whatever else is there, and the pages tell of it. A mark with no
+        // note is one left behind, and goes; the rest of misc stays.
+        match (restore_note(), message.is_restore()) {
+            (Ok(Some(parts)), _) => {
+                if !message.is_restore() {
+                    skyward_sys::kmsg(&format!("a restore of {parts:?} did not end; its mark goes back into misc over {:?} {:?}", message.command, message.args))?;
+                    bcb::arm_restore(&misc)?;
+                }
+                request = bcb::Request { restore: true, ..bcb::Request::default() };
+            }
+            (Ok(None), true) => {
+                skyward_sys::kmsg("misc holds a restore's mark with no note of a restore; the mark goes")?;
+                bcb::disarm_restore(&misc)?;
+            }
+            (Err(e), true) => skyward_sys::kmsg(&format!("misc holds a restore's mark, and its note cannot be read: the mark stays: {e:#}"))?,
+            (kept, false) => {
+                if let Err(e) = kept {
+                    skyward_sys::kmsg(&format!("whether a restore did not end is not known: {e:#}"))?;
+                }
+                if !request.work.lasts() {
+                    bcb::clear(&misc)?;
+                }
+            }
         }
         let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
         skyward_sys::kmsg(&format!(
@@ -779,6 +920,7 @@ fn recovery() -> Result<()> {
             message.args,
             request.work
         ))?;
+        skyward_sys::boot_mark("the recovery started")?;
         if !request.unknown.is_empty() {
             skyward_sys::kmsg(&format!("misc arguments this recovery does not know: {:?}", request.unknown))?;
         }
@@ -803,6 +945,15 @@ fn recovery() -> Result<()> {
         match skyward_sys::clock::set_from_rtc() {
             Ok(ms) => skyward_sys::kmsg(&format!("clock set to {} ms from the RTC and persist", ms))?,
             Err(e) => skyward_sys::kmsg(&format!("clock not set: {e:#}"))?,
+        }
+        // Without Android's offset, the time the user set by hand, carried
+        // on by the RTC since, where the RTC has not begun again.
+        #[cfg(target_os = "android")]
+        if skyward_sys::clock::how() == skyward_sys::clock::How::Unknown {
+            match clock_by_hand() {
+                Ok(said) => skyward_sys::kmsg(&said)?,
+                Err(e) => skyward_sys::kmsg(&format!("the time set by hand is not taken: {e:#}"))?,
+            }
         }
         // The kernel starts every core at its top frequency, and keeps idle
         // ones from powering down, until the phone's own system boots and
@@ -838,6 +989,35 @@ fn recovery() -> Result<()> {
     run().inspect_err(|e| {
         let _ = skyward_sys::kmsg(&format!("recovery failed: {e:#}"));
     })
+}
+
+/// Set the clock from the time the user set by hand, kept on /metadata
+/// against the RTC's count then, and keep it against the RTC's count now:
+/// a later start finds the RTC begun again sooner. Says what came of it.
+#[cfg(target_os = "android")]
+fn clock_by_hand() -> Result<String> {
+    use skyward_sys::clock::{self, Pair};
+    let Some(text) = settings::note(clock::KEPT)? else { return Ok("the time was never set by hand: it is not known".into()) };
+    let Some(pair) = Pair::read(&text) else { return Ok(format!("{} does not read: the time is not known", clock::KEPT)) };
+    let rtc = clock::rtc()?;
+    let Some(now) = pair.now(rtc) else {
+        return Ok(format!("the RTC counts {rtc} s, less than the {} s it counted when the time was kept: it began again, and the time is not known", pair.rtc));
+    };
+    clock::set_unix(now, true)?;
+    settings::keep_note(clock::KEPT, &Pair { rtc, real: now, ..pair }.text())?;
+    Ok(format!("clock set to {now} s, from the time set by hand at {} carried on by the RTC", pair.set))
+}
+
+/// The parts a restore of Skyward's own that did not end was writing, as
+/// its note on /metadata keeps them; none where no restore is under way.
+#[cfg(target_os = "android")]
+fn restore_note() -> Result<Option<Vec<String>>> {
+    Ok(backup::Note::kept()?.map(|note| note.parts))
+}
+
+#[cfg(not(target_os = "android"))]
+fn restore_note() -> Result<Option<Vec<String>>> {
+    Ok(None)
 }
 
 /// Map and mount the slot's partitions from super, then bring up what runs

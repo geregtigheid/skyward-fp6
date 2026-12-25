@@ -80,6 +80,7 @@ fn program(path: &str, libraries: &[&str], user: &str, groups: &[&str]) -> Servi
         user: Some(user.into()),
         groups: strings(groups),
         capabilities: Vec::new(),
+        early: false,
     }
 }
 
@@ -103,9 +104,13 @@ fn listeners() -> Service {
 
 /// The builds of the hardware a partition's main descriptions are named
 /// after, which a phone is one of: `manifest_<build>.xml` in the
-/// partition's description folder.
+/// partition's description folder. A partition that describes no services,
+/// as the FP6's odm partition, has none.
 fn builds(codename: &str, partition: &str) -> Vec<String> {
     let folder = described(codename).join(partition).join("etc/vintf");
+    if !folder.exists() {
+        return Vec::new();
+    }
     let mut builds: Vec<String> = std::fs::read_dir(&folder)
         .unwrap_or_else(|e| panic!("list {}: {e}", folder.display()))
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -452,4 +457,39 @@ fn every_phone_s_init_names_the_build_its_vendor_partition_describes_after_its_c
             assert_eq!(naming::steps(&phone(codename, &named)).unwrap(), [], "{codename}, named {chip}");
         }
     }
+}
+
+/// The FP6's bootloader's words, from its /proc/bootconfig
+/// on FP6.QREL.16.115.0.
+const FP6_BOOT: [(&str, &str); 2] = [("ro.boot.hardware", "qcom"), ("ro.boot.sku", "608")];
+
+#[test]
+fn fp6_s_programs_are_found_in_its_stock_partitions() {
+    let makes_the_chip_out = Service { oneshot: true, user: None, groups: Vec::new(), ..program("/vendor/bin/init.qti.qcv.sh", &ON_VENDOR, "root", &[]) };
+    assert_eq!(
+        naming::steps(&phone("FP6", &FP6_BOOT)).unwrap(),
+        [Does::Run(Box::new(Started::from(makes_the_chip_out))), Does::Set { name: "ro.boot.product.vendor.sku".into(), value: "${ro.vendor.qti.soc_name}".into() }],
+        "its init names the build after the chip, volcano"
+    );
+    let mut properties = FP6_BOOT.to_vec();
+    properties.push(("ro.boot.product.vendor.sku", "volcano"));
+    let steps = secure::steps(&phone("FP6", &properties)).unwrap();
+    assert_eq!(
+        names(&steps),
+        [
+            "qseecomd",
+            "ssgtzd",
+            "android.hardware.security.keymint-service-qti",
+            "android.hardware.gatekeeper-service-qti",
+            "android.hardware.boot-service.qti",
+        ],
+        "no weaver: the screen lock's secret is the gatekeeper's and the key service's alone"
+    );
+    let found = secure::programs(&steps);
+    let [listeners, openers, keys, credentials, boot] = &found[..] else { panic!("five programs") };
+    assert_eq!(listeners.service, Service { ready_property: Some("vendor.sys.listeners.registered".into()), ..program("/vendor/bin/qseecomd", &ON_VENDOR, "root", &["root", "drmrpc"]) });
+    assert_eq!(openers.service.capabilities, strings(&["WAKE_ALARM", "BLOCK_SUSPEND"]));
+    assert_eq!(keys.service.ready_service.as_deref(), Some(KEYS));
+    assert_eq!(credentials.service.ready_service.as_deref(), Some(CREDENTIALS));
+    assert_eq!(boot.service.ready_service.as_deref(), Some(BOOT));
 }

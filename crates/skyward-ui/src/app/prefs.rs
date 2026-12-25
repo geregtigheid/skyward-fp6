@@ -534,6 +534,16 @@ mod tests {
     }
 
     #[test]
+    fn the_card_is_kept_as_where_backups_go() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.backup_to = Place::SdCard;
+        let kept = app.settings();
+        let mut next = App::new(Screen::Home, W, H, PPD);
+        next.take_settings(Some(&kept), None);
+        assert_eq!(next.state.backup_to, Place::SdCard);
+    }
+
+    #[test]
     fn logs_are_exported_as_ticked_where_they_can_go() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Logs, W, H, PPD);

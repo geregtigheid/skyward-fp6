@@ -202,6 +202,10 @@ pub struct Opening {
     pub mounted: Option<Opened>,
     /// The users whose own files are still closed, the owner first.
     pub closed: Vec<Closed>,
+    /// The users with a screen lock whose own files were open already: the
+    /// kernel holds their keys, let in by a recovery that ran before this
+    /// one, and nobody is asked for them again.
+    pub held: Vec<u32>,
 }
 
 /// Open the data partition as far as it opens with nothing a user knows:
@@ -226,11 +230,11 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
         if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
             show_owner_storage()?;
         }
-        return Ok(Opening { mounted, closed: Vec::new() });
+        return Ok(Opening { mounted, closed: Vec::new(), held: Vec::new() });
     }
     let service = key_service(keys)?;
     open_shared(service)?;
-    let mut closed = Vec::new();
+    let mut locked = Vec::new();
     let mut owner = Note::default();
     for user in open_users(service)? {
         let protector = protector(user)?;
@@ -241,10 +245,36 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
                     owner = note;
                 }
             }
-            Some(lock) => closed.push(Closed { user, lock: lock.kind, made_up: made_up(user, &protector.id), why: None }),
+            Some(lock) => locked.push(Closed { user, lock: lock.kind, made_up: made_up(user, &protector.id), why: None }),
         }
     }
-    Ok(Opening { mounted, closed: open_made_up(service, closed, &owner) })
+    // Where the partition was mounted already, a recovery that ran before
+    // this one, and stopped, may have let users' keys in: the kernel says
+    // whose it holds, and those users' own files are open.
+    let still = match mounted {
+        Some(_) => locked.iter().map(|c| c.user).collect(),
+        None => crate::fscrypt::still_closed(&locked.iter().map(|c| (c.user, c.made_up)).collect::<Vec<_>>(), OWNER, own_key_held),
+    };
+    let held: Vec<u32> = locked.iter().map(|c| c.user).filter(|u| !still.contains(u)).collect();
+    if held.contains(&OWNER) {
+        show_owner_storage()?;
+    }
+    let closed = locked.into_iter().filter(|c| still.contains(&c.user)).collect();
+    Ok(Opening { mounted, closed: open_made_up(service, closed, &owner), held })
+}
+
+/// Where the phone keeps a part of each user's own files: a folder for
+/// each, encrypted with that user's own key.
+const SYSTEM_CE: &str = "/data/system_ce";
+
+/// Whether the kernel holds `user`'s own key: their folder of the
+/// system's own files is encrypted with it, and the kernel says whether
+/// it holds the key, without anything under the folder being read. A
+/// folder that is not there, not encrypted, or not answered for counts as
+/// closed, and the user is asked as ever.
+fn own_key_held(user: u32) -> bool {
+    let own = Path::new(SYSTEM_CE).join(user.to_string());
+    own.is_dir() && matches!(crate::fscrypt::key_held(&own), Ok(Some(true)))
 }
 
 /// Open the own files of `user` with what they typed at their screen lock

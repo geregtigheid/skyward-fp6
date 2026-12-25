@@ -22,3 +22,8 @@ skyward-sys = { path = "../skyward-sys" }
 # phone.
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 zerocopy = { version = "0.8.63", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# The tests run the session on the computer (dev8.4).
+skyward-sys = { path = "../skyward-sys" }

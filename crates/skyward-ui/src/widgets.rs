@@ -996,7 +996,9 @@ pub fn toast(c: &mut Canvas, t: &Theme, f: &Fonts, text: &str) {
     let lines = wrap(c, &f.heading, text, px, m.w as f32 - m.margin * 2.0 - side * 2.0);
     let widest = lines.iter().map(|line| c.text_width(&f.heading, line, px)).fold(0.0, f32::max);
     let (w, h) = (widest + side * 2.0, line_h + m.sub_pitch * lines.len().saturating_sub(1) as f32);
-    let (x, y) = ((m.w as f32 - w) / 2.0, m.h as f32 - m.dp(120.0));
+    // A message on more lines grows up the screen from where one line sits,
+    // whole on the screen however long (dev8.2: long hints went below it).
+    let (x, y) = ((m.w as f32 - w) / 2.0, m.h as f32 - m.dp(120.0) - (h - line_h));
     c.fill_round_rect(x, y, w, h, line_h / 2.0, Rgba::rgb(30, 30, 30).with_alpha(235));
     for (k, line) in lines.iter().enumerate() {
         c.text_center(&f.heading, line, m.w as f32 / 2.0, y + line_h / 2.0 + m.sub_pitch * k as f32, px, Rgba::rgb(255, 255, 255));
@@ -1454,11 +1456,18 @@ pub struct Row<'a> {
     pub sub: Option<&'a str>,
     pub trail: Trail<'a>,
     pub tint: Option<Rgba>,
+    /// The title set in the strong weight, as a choice's name over what it
+    /// does.
+    pub strong: bool,
 }
 
 impl<'a> Row<'a> {
     pub fn new(title: &'a str) -> Self {
-        Row { icon: None, fan: None, title, tag: None, sub: None, trail: Trail::Arrow, tint: None }
+        Row { icon: None, fan: None, title, tag: None, sub: None, trail: Trail::Arrow, tint: None, strong: false }
+    }
+    pub fn strong(mut self) -> Self {
+        self.strong = true;
+        self
     }
     pub fn icon(mut self, color: Rgba, icon: Icon) -> Self {
         self.icon = Some((color, icon));
@@ -1593,7 +1602,8 @@ fn layout(c: &Canvas, t: &Theme, f: &Fonts, r: &Row) -> Layout {
         _ => (Vec::new(), 0.0, None),
     };
     let text_max = card_w - text_x - (end + value_w);
-    let title_lines = if one_line { vec![r.title.to_string()] } else { fitted(c, &f.heading, r.title, m.row_title_px, text_max) };
+    let title_face = if r.strong { &f.strong } else { &f.heading };
+    let title_lines = if one_line { vec![r.title.to_string()] } else { fitted(c, title_face, r.title, m.row_title_px, text_max) };
     let sub_lines = r.sub.map(|s| wrap(c, &f.body, s, m.sub_px, text_max)).unwrap_or_default();
     let mut lay = Layout { text_x, text_max, title_lines, value_lines, value_w, value_max, sub_lines, h: 0.0 };
     lay.h = if lay.title_lines.len() == 1 && lay.sub_lines.is_empty() {
@@ -1635,8 +1645,9 @@ fn draw_row(c: &mut Canvas, t: &Theme, f: &Fonts, r: &Row, lay: &Layout, top: f3
     let title_room = (lay.text_max - tag_room(c, t, f, r)).max(0.0);
     let title_max = Some(title_room);
     let (tt, tb) = f.heading.ink(m.row_title_px);
+    let title_face = if r.strong { &f.strong } else { &f.heading };
     let title_cy = if lay.title_lines.len() == 1 && lay.sub_lines.is_empty() {
-        c.text_vc(&f.heading, r.title, tx, cy, m.row_title_px, color, title_max);
+        c.text_vc(title_face, r.title, tx, cy, m.row_title_px, color, title_max);
         cy
     } else {
         let ink_top = cy - lay.block(t, f) / 2.0;
@@ -1645,7 +1656,7 @@ fn draw_row(c: &mut Canvas, t: &Theme, f: &Fonts, r: &Row, lay: &Layout, top: f3
         // A title on lines of its own has been fitted to them already.
         let line_max = title_max.filter(|_| lay.title_lines.len() == 1);
         for line in &lay.title_lines {
-            c.text_top(&f.heading, line, tx, line_top, m.row_title_px, color, line_max);
+            c.text_top(title_face, line, tx, line_top, m.row_title_px, color, line_max);
             line_top += pitch;
         }
         let mut st_top = line_top - pitch + (tb - tt) + m.sub_gap;
@@ -3439,7 +3450,9 @@ mod tests {
         toast(&mut c, &t, &f, "Снимок экрана сохранён во внутренней памяти телефона, в папке Pictures/Screenshots");
         let two = dark(&c);
         assert!(two.0 >= t.m.margin && two.2 <= 1200.0 - t.m.margin, "between the screen's margins: {two:?}");
-        assert!(two.3 - two.1 > one.3 - one.1 && two.1 == one.1, "taller, from the same top: {one:?} {two:?}");
+        // dev8.2: taller up the screen, from the same bottom, so that a
+        // message on many lines stays whole on it.
+        assert!(two.3 - two.1 > one.3 - one.1 && two.3 == one.3 && two.1 < one.1, "taller, from the same bottom: {one:?} {two:?}");
     }
 
     #[test]

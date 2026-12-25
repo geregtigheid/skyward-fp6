@@ -19,6 +19,11 @@ const MEMTAG_MESSAGE: Range<u64> = 32 * 1024 + 64..32 * 1024 + 128;
 /// recovery to erase the phone by: from 16 KiB up to the system's own space.
 const WIPE_PACKAGE: Range<u64> = 16 * 1024..32 * 1024;
 
+/// The argument Skyward leaves in misc while a restore of its own writes,
+/// and after one that stopped partway: the phone starts in the recovery
+/// until the restore ends, whatever else the system asked for meanwhile.
+pub const RESTORE_MARK: &str = "--skyward_restore";
+
 /// The filesystems a request may have the data partition formatted as, the
 /// two Android's own recovery formats it as.
 pub const REFORMATS: [&str; 2] = ["ext4", "f2fs"];
@@ -51,6 +56,17 @@ impl Bcb {
             Some(_) => bail!("misc holds an unknown recovery message {recovery:?}"),
         };
         Ok(Bcb { command, args })
+    }
+
+    /// The message a restore of Skyward's own leaves: the recovery, with
+    /// its mark.
+    pub fn restore() -> Bcb {
+        Bcb { command: "boot-recovery".into(), args: vec![RESTORE_MARK.into()] }
+    }
+
+    /// Whether the message is the one a restore of Skyward's own left.
+    pub fn is_restore(&self) -> bool {
+        self.command == "boot-recovery" && self.args.iter().any(|a| a == RESTORE_MARK)
     }
 
     /// Whether the message asks the bootloader for the recovery: for work of
@@ -125,6 +141,9 @@ impl Bcb {
                     None => unread(),
                 },
                 "system_stopped" => stopped = true,
+                // A restore of Skyward's own keeps the phone here; the
+                // recovery's pages tell of it.
+                "skyward_restore" => r.restore = true,
                 // How Android's own recovery reads a package, and how its
                 // text shows.
                 "install_with_fuse" | "update_wipe" | "export_validate" | "show_text" => {}
@@ -219,6 +238,9 @@ pub struct Request {
     pub keep_memtag_mode: bool,
     /// Arguments the recovery knows nothing of.
     pub unknown: Vec<String>,
+    /// The mark a restore of Skyward's own leaves while it writes, and
+    /// after it stopped partway.
+    pub restore: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -326,6 +348,26 @@ pub fn write(misc: &Path, bcb: &Bcb) -> Result<()> {
     f.sync_all().with_context(|| format!("sync {}", misc.display()))
 }
 
+/// Have the phone start in the recovery while a restore of Skyward's own
+/// writes and until it ends: its message over the command and the
+/// recovery's arguments, the rest of the bootloader message and of misc as
+/// they were.
+pub fn arm_restore(misc: &Path) -> Result<()> {
+    write(misc, &Bcb::restore())
+}
+
+/// Take the message a restore of Skyward's own left away, where it is still
+/// there: its command and arguments emptied, the status, the stage and the
+/// rest of misc as they were. A message the system left since is let be.
+/// Whether it was there.
+pub fn disarm_restore(misc: &Path) -> Result<bool> {
+    if !read(misc)?.is_restore() {
+        return Ok(false);
+    }
+    write(misc, &Bcb::default())?;
+    Ok(true)
+}
+
 /// The wipe package the system of an A/B phone left in misc, `size` bytes,
 /// for erasing the phone by.
 pub fn wipe_package(misc: &Path, size: u64) -> Result<Vec<u8>> {
@@ -374,6 +416,41 @@ mod tests {
         // bootonce-bootloader.
         let bcb = Bcb::parse(&message(b"boot-recovery\0oader", b"")).unwrap();
         assert_eq!(bcb, Bcb { command: "boot-recovery".into(), args: Vec::new() });
+    }
+
+    /// The restore's own message is read as no work, with its mark, and is
+    /// put in and taken out with the rest of misc's bootloader message
+    /// left as it was.
+    #[test]
+    fn a_restore_s_mark_goes_in_and_out_alone() {
+        let raw = message(b"boot-recovery", b"recovery\n--skyward_restore\n");
+        let bcb = Bcb::parse(&raw).unwrap();
+        assert!(bcb.is_restore());
+        let r = bcb.request();
+        assert_eq!((r.work, r.restore, r.unknown.len()), (Work::Menu, true, 0));
+        assert!(!Bcb { command: "boot-recovery".into(), args: vec!["--wipe_data".into()] }.is_restore());
+        assert!(!Bcb::default().is_restore());
+
+        let misc = std::env::temp_dir().join(format!("skyward-misc-{}", std::process::id()));
+        let mut whole = vec![0u8; 64 << 10];
+        // The status, the stage, the reserved space, the wipe package and
+        // the system's own space, each with something in it.
+        for (at, what) in [(32usize, &b"status"[..]), (832, b"stage"), (900, b"reserved"), (16 << 10, b"wipe package"), (32 << 10, b"virtual A/B")] {
+            whole[at..at + what.len()].copy_from_slice(what);
+        }
+        std::fs::write(&misc, &whole).unwrap();
+        arm_restore(&misc).unwrap();
+        assert!(read(&misc).unwrap().is_restore());
+        let armed = std::fs::read(&misc).unwrap();
+        let outside = |raw: &[u8]| [raw[32..64].to_vec(), raw[832..].to_vec()].concat();
+        assert_eq!(outside(&armed), outside(&whole), "nothing but the command and the recovery's arguments changes");
+        assert!(disarm_restore(&misc).unwrap());
+        assert_eq!(std::fs::read(&misc).unwrap(), whole, "and taken out, misc is as it was");
+        assert!(!disarm_restore(&misc).unwrap(), "nothing left to take out");
+        write(&misc, &Bcb { command: "boot-recovery".into(), args: vec!["--wipe_data".into()] }).unwrap();
+        assert!(!disarm_restore(&misc).unwrap(), "a message the system left is let be");
+        assert_eq!(read(&misc).unwrap().args, ["--wipe_data"]);
+        std::fs::remove_file(&misc).unwrap();
     }
 
     #[test]

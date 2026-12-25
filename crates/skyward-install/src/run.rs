@@ -804,7 +804,14 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         let _ = kmsg(&format!("install: super lists no logical partitions: {e:#}"));
         Vec::new()
     });
-    let all = image::targets(image.kind, file_name.map(image::named), dir, &logical)?;
+    let named = file_name.map(image::named);
+    let all: Vec<Target> = image::targets(image.kind, named, dir, &logical)?.into_iter().filter(|t| !crate::protected(&t.name)).collect();
+    if all.is_empty()
+        && let Some(name) = named.filter(|n| crate::protected(n))
+    {
+        let _ = kmsg(&format!("install: {name} is protected, and the image is not written"));
+        return Ok(Done::Decided(Outcome::Refused(Refusal::Protected(name.to_string()))));
+    }
     let state = skyward_vab::snapshot_state()?;
     let partitions: Vec<Target> = all.iter().filter(|t| state == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
     if partitions.is_empty() {

@@ -134,11 +134,30 @@ fn real(path: &Path) -> Result<PathBuf> {
 }
 
 /// Whether an entry is where a filesystem, or a file, is mounted: it sits
-/// on another device than the folder it is in.
+/// on another device than the folder it is in, or the kernel says a mount
+/// begins there, as one of a part of the same filesystem bound there does.
 fn mounted_at(path: &Path, meta: &fs::Metadata) -> Result<bool> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { return Ok(true) };
     let up = fs::metadata(parent).with_context(|| format!("look at {}", parent.display()))?;
-    Ok(up.dev() != meta.dev())
+    Ok(up.dev() != meta.dev() || mount_root(path)?)
+}
+
+/// Whether a mount begins at `path`: another filesystem's, or a part of
+/// the same filesystem bound there, whose device is that of the folder it
+/// is in and so tells nothing. The kernel says so of each mount's root;
+/// links are not followed. A kernel that does not say is not taken at its
+/// silence: that is an error, and whatever asked does not go on.
+pub fn mount_root(path: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).with_context(|| format!("{} holds a zero byte", path.display()))?;
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+    if unsafe { libc::statx(libc::AT_FDCWD, c.as_ptr(), flags, 0, &mut stx) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("look at {}", path.display()));
+    }
+    let bit = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    ensure!(stx.stx_attributes_mask & bit != 0, "the kernel does not tell whether a filesystem is mounted at {}", path.display());
+    Ok(stx.stx_attributes & bit != 0)
 }
 
 /// The bytes the files of `paths` hold and how many entries they are,
@@ -148,7 +167,7 @@ fn mounted_at(path: &Path, meta: &fs::Metadata) -> Result<bool> {
 fn measure(paths: &[PathBuf], one_filesystem: bool) -> Result<(u64, u64)> {
     fn walk(path: &Path, dev: Option<u64>, one_filesystem: bool, sum: &mut (u64, u64)) -> Result<()> {
         let meta = fs::symlink_metadata(path).with_context(|| format!("look at {}", path.display()))?;
-        if one_filesystem && meta.is_dir() && dev.is_some_and(|d| d != meta.dev()) {
+        if one_filesystem && meta.is_dir() && dev.is_some() && (dev != Some(meta.dev()) || mount_root(path)?) {
             bail!("another filesystem is mounted at {}; unmount it first", path.display());
         }
         sum.1 += 1;
@@ -238,39 +257,51 @@ fn plan(sources: &[PathBuf], into: &Path, clash: Clash, moving: bool) -> Result<
     Ok(out)
 }
 
-/// What the filesystem holding the folder `into` keeps of an entry: one
-/// made for other systems keeps neither owners, permissions nor extended
-/// attributes.
-#[cfg(target_os = "android")]
+/// What the filesystem holding the folder `into` keeps of an entry, as
+/// its kind says (dev8.3: read on the computer the tests run on as well,
+/// rather than taken for granted there).
 fn keeps(into: &Path) -> Result<Keeps> {
     use std::os::unix::ffi::OsStrExt;
-    const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
-    const SDCARDFS_SUPER_MAGIC: u64 = 0x5dca_2df5;
     let c = std::ffi::CString::new(into.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", into.display()))?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("look at the filesystem of {}", into.display()));
     }
-    let foreign = [libc::MSDOS_SUPER_MAGIC as u64, EXFAT_SUPER_MAGIC, libc::FUSE_SUPER_MAGIC as u64, SDCARDFS_SUPER_MAGIC];
-    let native = !foreign.contains(&st.f_type);
-    Ok(Keeps { owner: native, mode: native, xattrs: native })
+    #[allow(clippy::unnecessary_cast)]
+    Ok(keeps_of(st.f_type as u64))
 }
 
-/// A computer the tests run on keeps owners and permissions; extended
-/// attributes are copied only on the phone.
-#[cfg(not(target_os = "android"))]
-fn keeps(_into: &Path) -> Result<Keeps> {
-    Ok(Keeps { owner: true, mode: true, xattrs: false })
+/// The kinds of filesystem made for other systems: FAT, exFAT, and what
+/// FUSE or sdcardfs show of them. Each entry has the owner, group,
+/// permissions and label its mount gives every entry, and keeps none of
+/// its own.
+const FOREIGN: [u64; 4] = [libc::MSDOS_SUPER_MAGIC as u64, 0x2011_bab0, libc::FUSE_SUPER_MAGIC as u64, 0x5dca_2df5];
+
+/// What a filesystem of the kind `f_type` keeps of an entry: one made for
+/// other systems keeps neither owners, permissions nor extended
+/// attributes. Extended attributes are copied only on the phone.
+fn keeps_of(f_type: u64) -> Keeps {
+    let native = !FOREIGN.contains(&f_type);
+    Keeps { owner: native, mode: native, xattrs: native && cfg!(target_os = "android") }
 }
 
 /// What each entry a copy into the folder `into` makes is given under
 /// `ownership`.
 fn give(into: &Path, ownership: Ownership) -> Result<Give> {
-    let keeps = keeps(into)?;
-    if ownership == Ownership::Kept {
+    give_on(keeps(into)?, into, ownership)
+}
+
+/// What each entry made in the folder `into`, on a filesystem that keeps
+/// `keeps`, is given under `ownership`. On one that keeps no owners, as
+/// FAT and exFAT keep none, the mount gives every entry the same owner,
+/// group, permissions and label, which is what the folder's own have and
+/// what shared storage asks for: nothing is given, and nothing is asked of
+/// the folder. Until dev8.3 that was refused, and the computer could write
+/// nothing on a card over file transfer (dev8.2 acceptance, B2).
+fn give_on(keeps: Keeps, into: &Path, ownership: Ownership) -> Result<Give> {
+    if ownership == Ownership::Kept || !keeps.owner {
         return Ok(Give::Original(keeps));
     }
-    ensure!(keeps.owner, "{} is on a filesystem that keeps no owners to give what is made there", into.display());
     let folder = fs::metadata(into).with_context(|| format!("look at {}", into.display()))?;
     let mode = (ownership == Ownership::Shared).then_some(folder.mode() & 0o7777);
     Ok(Give::Folder(Like { uid: folder.uid(), gid: folder.gid(), label: label(into)?, mode }))
@@ -650,7 +681,7 @@ pub fn delete_files(folders: &[PathBuf], cancel: &AtomicBool, progress: &mut dyn
 fn files_in(folder: &Path, dev: Option<u64>, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
     let meta = fs::symlink_metadata(folder).with_context(|| format!("look at {}", folder.display()))?;
     ensure!(meta.is_dir(), "{} is not a folder", folder.display());
-    if dev.is_some_and(|d| d != meta.dev()) {
+    if dev.is_some() && (dev != Some(meta.dev()) || mount_root(folder)?) {
         bail!("another filesystem is mounted at {}; unmount it first", folder.display());
     }
     for entry in fs::read_dir(folder).with_context(|| format!("read {}", folder.display()))? {
@@ -1336,6 +1367,109 @@ mod tests {
         });
         assert!(stopped.unwrap_err().is::<Cancelled>());
         assert!(!at.join("into/a.jpg").exists());
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_folder_no_mount_begins_at_is_told_so() {
+        let at = scratch("unmounted");
+        fs::create_dir(at.join("d")).unwrap();
+        assert!(!mount_root(&at.join("d")).unwrap());
+        assert!(mount_root(Path::new("/")).unwrap(), "the root of all is a mount's");
+        assert!(mount_root(&at.join("none")).is_err(), "what is not there is no answer");
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// Bind a folder of the same filesystem at `on`, as a mount namespace of
+    /// the test's own lets it: `unshare -rm` gives one.
+    pub(crate) fn bind(from: &Path, on: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let r = unsafe { libc::mount(c(from).as_ptr(), c(on).as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        assert_eq!(r, 0, "bind {} at {}: {}", from.display(), on.display(), std::io::Error::last_os_error());
+    }
+
+    /// A folder of the same filesystem bound inside one deleted is told by
+    /// the kernel, its device telling nothing: nothing goes.
+    #[test]
+    #[ignore = "binds a folder: run in a mount namespace of its own, unshare -rm"]
+    fn a_folder_bound_inside_one_deleted_is_refused_before_anything_goes() {
+        let at = scratch("bound");
+        fs::create_dir_all(at.join("kept")).unwrap();
+        fs::write(at.join("kept/precious"), b"x").unwrap();
+        fs::create_dir_all(at.join("gone/inner/on")).unwrap();
+        fs::write(at.join("gone/a"), b"a").unwrap();
+        bind(&at.join("kept"), &at.join("gone/inner/on"));
+        assert_eq!(fs::metadata(at.join("gone/inner/on")).unwrap().dev(), fs::metadata(&at).unwrap().dev(), "the same filesystem");
+        assert!(mount_root(&at.join("gone/inner/on")).unwrap());
+        let refused = delete(&[at.join("gone")], &AtomicBool::new(false), &mut quiet());
+        assert!(format!("{:#}", refused.unwrap_err()).contains("mounted at"));
+        assert!(at.join("gone/a").exists() && at.join("kept/precious").exists(), "nothing went");
+        let refused = delete_files(&[at.join("gone")], &AtomicBool::new(false), &mut quiet());
+        assert!(refused.is_err() && at.join("gone/a").exists());
+        unsafe { libc::umount2(std::ffi::CString::new(at.join("gone/inner/on").as_os_str().as_encoded_bytes()).unwrap().as_ptr(), 0) };
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// dev8.3 (dev8.2 acceptance, B2): what a filesystem keeps is read from
+    /// its kind, on the computer the tests run on as well. FAT, exFAT and
+    /// what FUSE or sdcardfs show keep no owners, permissions nor
+    /// attributes; the phone's own filesystems and the computer's keep
+    /// owners and permissions.
+    #[test]
+    fn filesystems_made_for_other_systems_keep_no_owners() {
+        const MSDOS: u64 = 0x4d44;
+        const EXFAT: u64 = 0x2011_bab0;
+        const FUSE: u64 = 0x6573_5546;
+        const SDCARDFS: u64 = 0x5dca_2df5;
+        for foreign in [MSDOS, EXFAT, FUSE, SDCARDFS] {
+            assert_eq!(keeps_of(foreign), Keeps { owner: false, mode: false, xattrs: false }, "{foreign:#x}");
+        }
+        const F2FS: u64 = 0xf2f5_2010;
+        const EXT4: u64 = 0xef53;
+        const BTRFS: u64 = 0x9123_683e;
+        const TMPFS: u64 = 0x0102_1994;
+        for native in [F2FS, EXT4, BTRFS, TMPFS] {
+            assert_eq!(keeps_of(native), Keeps { owner: true, mode: true, xattrs: cfg!(target_os = "android") }, "{native:#x}");
+        }
+        let at = scratch("keeps");
+        assert!(keeps(&at).unwrap().owner, "the folder the tests write in is on a filesystem of the computer's own");
+        assert!(keeps(&at.join("not-there")).is_err(), "a folder not there has no filesystem to read");
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// dev8.3: where the mount gives every entry its owner, as a card's FAT
+    /// does, an entry made in shared storage, or as its folder's, is given
+    /// nothing and nothing is read of the folder; that is no error. On a
+    /// filesystem that keeps owners the folder's are still read, as for
+    /// internal storage before.
+    #[test]
+    fn entries_made_where_the_mount_gives_every_owner_are_given_nothing() {
+        let fat = keeps_of(libc::MSDOS_SUPER_MAGIC as u64);
+        let nowhere = Path::new("/nonexistent/skyward/card");
+        for ownership in [Ownership::Kept, Ownership::Folder, Ownership::Shared] {
+            assert_eq!(give_on(fat, nowhere, ownership).unwrap(), Give::Original(fat), "{ownership:?}");
+        }
+        let f2fs = keeps_of(0xf2f5_2010);
+        assert!(give_on(f2fs, nowhere, Ownership::Shared).is_err(), "internal storage's owner is read from the folder");
+        assert!(give_on(f2fs, nowhere, Ownership::Folder).is_err());
+        let at = scratch("fat-given");
+        let root = tree(&at);
+        fs::set_permissions(root.join("a.jpg"), fs::Permissions::from_mode(0o604)).unwrap();
+        let into = at.join("into");
+        fs::create_dir(&into).unwrap();
+        fs::set_permissions(&into, fs::Permissions::from_mode(0o750)).unwrap();
+        let shared = give_on(fat, &into, Ownership::Shared).unwrap();
+        copy_entry(&root.join("a.jpg"), &into.join("a.jpg"), &shared, &AtomicBool::new(false), &mut Progress::default(), &mut quiet()).unwrap();
+        copy_entry(&root.join("2026"), &into.join("2026"), &shared, &AtomicBool::new(false), &mut Progress::default(), &mut quiet()).unwrap();
+        let meta = |p: &str| fs::metadata(into.join(p)).unwrap();
+        assert_eq!(fs::read(into.join("a.jpg")).unwrap(), fs::read(root.join("a.jpg")).unwrap(), "the contents come whole");
+        assert_eq!(meta("a.jpg").mode() & 0o7777, 0o600, "no permissions are given: neither the original's nor the folder's");
+        assert_eq!(meta("2026/b.txt").mode() & 0o7777, 0o600);
+        assert_eq!(meta("a.jpg").mtime(), fs::metadata(root.join("a.jpg")).unwrap().mtime(), "the times still are");
+        let made = into.join("made.txt");
+        fs::write(&made, b"x").unwrap();
+        given(&made, &shared, false).unwrap();
         fs::remove_dir_all(&at).unwrap();
     }
 }

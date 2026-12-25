@@ -1,5 +1,6 @@
-//! Media Transfer Protocol: the phone's internal storage on a computer over
-//! USB, the way the stock system offers it.
+//! Media Transfer Protocol: the phone's internal storage and the card in its
+//! slot on a computer over USB, each a storage of its own, the way the stock
+//! system offers them.
 
 pub mod codes;
 pub mod dataset;
@@ -8,11 +9,15 @@ pub mod responder;
 pub mod store;
 pub mod time;
 
-#[cfg(target_os = "android")]
+// The service and the port are the phone's; the tests run the session on
+// the computer as well, over a computer of their own (dev8.4).
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod service;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod usb;
 
-pub use responder::{Device, Storage};
+pub use responder::{Device, Leases, Slot, Storage};
 #[cfg(target_os = "android")]
-pub use service::Service;
+pub use service::{Service, Unrested};

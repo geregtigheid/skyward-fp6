@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+# Updating Skyward from its releases on GitHub, which the FP6 build leaves
+# out; see skyward-ui.
+[features]
+self-update = ["skyward-ui/self-update"]
+
 [[bin]]
 name = "skyward"
 path = "src/main.rs"

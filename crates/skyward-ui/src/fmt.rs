@@ -118,9 +118,35 @@ pub fn charge(l: Lang, c: Charge) -> &'static str {
     })
 }
 
+/// What the charger does, as measured: while it charges and the power it
+/// feeds in is known, its band and the power, `Charging (2.9 W)`; else
+/// what the battery's status says.
+pub fn charging(l: Lang, b: &Battery) -> String {
+    use skyward_info::Speed;
+    match (b.charge, b.power) {
+        (Charge::Charging, Some(p)) => {
+            let band = l.pick(match p.speed {
+                Speed::Slow => texts::battery::SLOW_CHARGING,
+                Speed::Normal => texts::battery::CHARGING,
+                Speed::Fast => texts::battery::FAST_CHARGING,
+                Speed::VeryFast => texts::battery::VERY_FAST_CHARGING,
+            });
+            texts::battery::with_power(l, band, format!("{}.{}", p.tenths / 10, p.tenths % 10))
+        }
+        (other, _) => charge(l, other).to_string(),
+    }
+}
+
+/// Whether the charger feeds in as much as the fast bands take, as
+/// measured.
+pub fn fast(b: &Battery) -> bool {
+    use skyward_info::Speed;
+    b.charge == Charge::Charging && b.power.is_some_and(|p| matches!(p.speed, Speed::Fast | Speed::VeryFast))
+}
+
 /// `74% · 充电中`
 pub fn level(l: Lang, b: &Battery) -> String {
-    format!("{}% · {}", b.level, charge(l, b.charge))
+    format!("{}% · {}", b.level, charging(l, b))
 }
 
 pub fn celsius(tenths: i32) -> String {
@@ -300,6 +326,7 @@ pub fn backup_refusal(l: Lang, r: &BackupRefusal, restore: bool) -> String {
         BackupRefusal::OtherPhone(device) => refused::other_phone(l, device),
         BackupRefusal::Resized(name) => refused::resized(l, name),
         BackupRefusal::OlderAndroid { was, now } => refused::older_android(l, was, now),
+        BackupRefusal::Unchecked(why) => refused::unchecked(l, why),
     }
 }
 
@@ -366,6 +393,8 @@ pub fn part(l: Lang, p: Part) -> &'static str {
         Part::Art => texts::wipe::part::ART,
         Part::Logs => texts::wipe::part::LOGS,
         Part::Updates => texts::wipe::part::UPDATES,
+        Part::MediaKept => texts::wipe::advanced::MEDIA,
+        Part::DataKeepingKeys => texts::wipe::advanced::DATA,
     })
 }
 
@@ -445,6 +474,8 @@ pub fn erase_stop(l: Lang, s: &EraseStop) -> (String, Option<String>) {
                 Part::Art => failed::ART,
                 Part::Logs => failed::LOGS,
                 Part::Updates => failed::UPDATES,
+                Part::MediaKept => failed::MEDIA,
+                Part::DataKeepingKeys => failed::DATA,
             });
             (what, Some(why.clone()))
         }
@@ -632,6 +663,28 @@ fn instant(unix: i64) -> Timestamp {
 /// A Unix time on the calendar and clock of `zone`.
 fn local(unix: i64, zone: &TimeZone) -> DateTime {
     instant(unix).to_zoned(zone.clone()).datetime()
+}
+
+/// A Unix time as the date and time page types it, `2026-11-29 14:05`, on
+/// the calendar and clock of `zone`.
+pub fn typed_time(unix: i64, zone: &TimeZone) -> String {
+    let t = local(unix, zone);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year(), t.month(), t.day(), t.hour(), t.minute())
+}
+
+/// The Unix time typed as `2026-11-29 14:05` means on the clock of `zone`;
+/// none for anything else, or a year a phone's clock is not set to.
+pub fn read_typed_time(text: &str, zone: &TimeZone) -> Option<i64> {
+    let (date, time) = text.trim().split_once(' ')?;
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.trim().split(':').collect();
+    let ([y, m, day], [h, min]) = (d.as_slice(), t.as_slice()) else { return None };
+    let (y, m, day, h, min) = (y.parse::<i16>().ok()?, m.parse::<i8>().ok()?, day.parse::<i8>().ok()?, h.parse::<i8>().ok()?, min.parse::<i8>().ok()?);
+    if !(2020..=2099).contains(&y) {
+        return None;
+    }
+    let at = DateTime::new(y, m, day, h, min, 0, 0).ok()?;
+    Some(at.to_zoned(zone.clone()).ok()?.timestamp().as_second())
 }
 
 /// How far ahead of UTC the clocks of `zone` are at a Unix time, in
@@ -849,6 +902,7 @@ pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &Time
         (Refusal::Older { package, installed }, _) => refused::older(l, date(l, *package, zone), date(l, *installed, zone)),
         (Refusal::OlderPatch { package, installed }, _) => refused::older_patch(l, package, installed),
         (Refusal::NoPartition, _) => said(refused::NO_PARTITION),
+        (Refusal::Protected(name), _) => refused::protected(l, name),
         (Refusal::Battery { level, charging }, _) => refused::battery(l, level, skyward_install::least_charge(*charging)),
         (Refusal::Pending(state), _) => refused::pending(l, snapshot(l, state)),
         (Refusal::OldHost, _) => said(refused::OLD_HOST),
@@ -893,8 +947,9 @@ pub fn failure(l: Lang, f: &Failure, source: Source) -> (String, Option<String>)
                 (Trouble::Older, _) => failed::OLDER,
                 (Trouble::NoSpace, _) => failed::NO_SPACE,
                 (Trouble::Transfer, Source::Computer | Source::Rescue) => failed::TRANSFER_CABLE,
-                (Trouble::Transfer, Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. }) => failed::TRANSFER,
-                (Trouble::Transfer, Source::File(Place::UsbDrive) | Source::Opened { drive: true }) => failed::TRANSFER_DRIVE,
+                (Trouble::Transfer, Source::File(Place::Storage) | Source::Opened { on: Place::Storage } | Source::Asked { .. }) => failed::TRANSFER,
+                (Trouble::Transfer, Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive }) => failed::TRANSFER_DRIVE,
+                (Trouble::Transfer, Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard }) => failed::TRANSFER_CARD,
                 (Trouble::Write, _) => failed::WRITE,
                 (Trouble::Verify, _) => failed::VERIFY,
                 (Trouble::PostInstall, _) => failed::POST_INSTALL,
@@ -906,7 +961,8 @@ pub fn failure(l: Lang, f: &Failure, source: Source) -> (String, Option<String>)
         Failure::Script(code) => (failed::script(l, code), None),
         Failure::Disconnected => (said(failed::DISCONNECTED), None),
         Failure::Unreadable(why) => match source {
-            Source::File(Place::UsbDrive) | Source::Opened { drive: true } => (said(failed::UNREADABLE_DRIVE), Some(why.clone())),
+            Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive } => (said(failed::UNREADABLE_DRIVE), Some(why.clone())),
+            Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard } => (said(failed::UNREADABLE_CARD), Some(why.clone())),
             _ => (said(failed::UNREADABLE), Some(why.clone())),
         },
         Failure::Changed => match sent(source) {
@@ -1080,6 +1136,60 @@ pub fn storage_name(l: Lang) -> &'static str {
     l.pick(texts::transfer::STORAGE_NAME)
 }
 
+/// What a computer calls the card in the slot that file transfer offers.
+pub fn card_name(l: Lang) -> &'static str {
+    l.pick(texts::place::SD_CARD)
+}
+
+/// The card could not be ejected, as the system says why.
+pub fn card_not_ejected(l: Lang, why: &str) -> String {
+    texts::sd_card::not_ejected(l, why)
+}
+
+/// What was written to the card or the USB drive at `place` could not be
+/// let rest (dev8.2): not all of it may have gone out to it,
+/// `write_out`, or it could not be made read-only again.
+pub fn rest_failed(l: Lang, place: Place, write_out: bool, why: &str) -> String {
+    match (place, write_out) {
+        (Place::UsbDrive, true) => texts::usb_drive::write_out_failed(l, why),
+        (Place::UsbDrive, false) => texts::usb_drive::read_only_failed(l, why),
+        (_, true) => texts::sd_card::write_out_failed(l, why),
+        (_, false) => texts::sd_card::read_only_failed(l, why),
+    }
+}
+
+/// What the power key does, as said when it was let go too soon (`Hint::Hold`),
+/// held with nothing chosen (`Hint::Choose`), or let go short of a
+/// swipe-to-confirm knob's end (`Hint::Swipe`) (dev8.2).
+pub fn power_hint(l: Lang, hint: PowerHint) -> &'static str {
+    l.pick(match hint {
+        PowerHint::Hold => texts::toast::POWER_HINT,
+        PowerHint::Choose => texts::toast::POWER_HINT_CHOOSE,
+        PowerHint::Swipe => texts::toast::POWER_HINT_SWIPE,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerHint {
+    Hold,
+    Choose,
+    Swipe,
+}
+
+/// The card or the USB drive at `place` could not be ejected, and why.
+pub fn not_ejected(l: Lang, place: Place, why: &str) -> String {
+    match place {
+        Place::UsbDrive => texts::usb_drive::not_ejected(l, why),
+        _ => card_not_ejected(l, why),
+    }
+}
+
+/// File transfer offers the card to be read only, as the system says why
+/// it could not be made writable.
+pub fn card_read_only(l: Lang, why: &str) -> String {
+    texts::transfer::card_read_only(l, why)
+}
+
 /// File transfer kept internal storage from work that needed it back, as
 /// the system says why.
 pub fn transfer_kept(l: Lang, why: &str) -> String {
@@ -1219,6 +1329,8 @@ mod tests {
             full: Some(5_095_000),
             voltage: Some(4_482_000),
             quick: false,
+            input: None,
+            power: None,
             plugged: true,
         };
         assert_eq!(level(HANS, &b), "100% · 已充满");
@@ -1661,5 +1773,47 @@ mod tests {
         assert_eq!(users(Lang::Tr, &[0, 10]), "cihaz sahibi ve kullanıcı 10");
         assert_eq!(users(Lang::Ru, &[0, 10, 999]), "владелец, пользователь 10 и пользователь 999");
         assert_eq!(users(Lang::Fr, &[10]), texts::users::user(Lang::Fr, 10));
+    }
+
+    /// The charger's band and power as measured; a battery full or with no
+    /// measure says what its status says.
+    #[test]
+    fn charging_says_the_band_and_power_measured() {
+        use skyward_info::{ChargePower, Speed};
+        let battery = |charge, power| Battery {
+            level: 74,
+            charge,
+            temp: None,
+            health: None,
+            cycles: None,
+            design: None,
+            full: None,
+            voltage: None,
+            quick: false,
+            plugged: true,
+            input: None,
+            power,
+        };
+        let at = |tenths, speed| Some(ChargePower { tenths, speed });
+        assert_eq!(charging(Lang::En, &battery(Charge::Charging, at(29, Speed::Normal))), "Charging (2.9 W)");
+        assert_eq!(charging(Lang::En, &battery(Charge::Charging, at(12, Speed::Slow))), "Slow charging (1.2 W)");
+        assert_eq!(charging(Lang::En, &battery(Charge::Charging, at(52, Speed::Fast))), "Fast charging (5.2 W)");
+        assert_eq!(charging(Lang::En, &battery(Charge::Charging, at(98, Speed::VeryFast))), "Very fast charging (9.8 W)");
+        assert_eq!(charging(Lang::En, &battery(Charge::Charging, None)), "Charging", "nothing measured, nothing made up");
+        assert_eq!(charging(Lang::En, &battery(Charge::Full, at(8, Speed::Slow))), "Full");
+        assert_eq!(level(Lang::En, &battery(Charge::Charging, at(29, Speed::Normal))), "74% · Charging (2.9 W)");
+    }
+
+    #[test]
+    fn a_time_typed_reads_on_the_clock_of_the_zone_chosen() {
+        let warsaw: TimeZone = TimeZone::get("Europe/Warsaw").unwrap();
+        let utc = TimeZone::UTC;
+        let at = read_typed_time("2026-11-29 14:05", &warsaw).unwrap();
+        assert_eq!(read_typed_time("2026-11-29 13:05", &utc), Some(at), "Warsaw is an hour ahead of UTC in winter");
+        assert_eq!(typed_time(at, &warsaw), "2026-11-29 14:05");
+        assert_eq!(read_typed_time(" 2026-07-01 09:30 ", &warsaw), read_typed_time("2026-07-01 07:30", &utc), "two hours in summer");
+        for wrong in ["", "2026-11-29", "2026-13-01 10:00", "2026-02-30 10:00", "2026-11-29 25:00", "1970-01-03 09:23", "29.11.2026 14:05", "2026-11-29 14:05:00"] {
+            assert_eq!(read_typed_time(wrong, &warsaw), None, "{wrong:?}");
+        }
     }
 }

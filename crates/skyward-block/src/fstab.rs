@@ -4,8 +4,26 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Where the phone's own partitions keep the table.
-pub const FILES: [&str; 2] = ["/vendor/etc/fstab.qcom", "/odm/etc/fstab.qcom"];
+/// The folders the phone's own partitions keep the table in, in the order
+/// their tables are read.
+const FOLDERS: [&str; 2] = ["/vendor/etc", "/odm/etc"];
+
+/// What the bootloader names the table after, in the order Android's own
+/// first stage tries the names (`GetFstabPath()` in fs_mgr's libfstab):
+/// `fstab.<value>` of the first of these that is given and has a table.
+/// Most phones are given no suffix of its own, and their table is named
+/// after the hardware, `fstab.qcom`; others, the FP6 among
+/// them, are told `androidboot.fstab_suffix=default`.
+const NAMED_BY: [&str; 3] = ["fstab_suffix", "hardware", "hardware.platform"];
+
+/// What the table is named after when the bootloader's words cannot be
+/// read: the hardware of the phones Skyward was first built for.
+const FALLBACK: &str = "qcom";
+
+/// Where the kernel keeps what the bootloader says, as a boot
+/// configuration and on its command line, the latter in older phones.
+const BOOT_CONFIG: &str = "/proc/bootconfig";
+const COMMAND_LINE: &str = "/proc/cmdline";
 
 /// One filesystem the phone knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,16 +71,67 @@ pub fn entries(text: &str) -> Vec<Entry> {
 
 /// Every entry of the phone's own table, read from wherever the table is.
 fn table() -> Result<Vec<Entry>> {
+    let said = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let mut out = Vec::new();
-    for file in FILES {
-        let text = match std::fs::read_to_string(file) {
+    for file in files(Path::new("/"), &said(BOOT_CONFIG), &said(COMMAND_LINE)) {
+        let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {file}")),
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
         };
         out.extend(entries(&text));
     }
     Ok(out)
+}
+
+/// The tables under `root` the phone mounts its filesystems by: those of
+/// the first name the bootloader gives, in `boot_config` or else on the
+/// `command_line`, that the vendor or the odm partition has a table of, each
+/// partition's in turn; the ones named after the hardware of the phones
+/// Skyward was first built for where none is.
+fn files(root: &Path, boot_config: &str, command_line: &str) -> Vec<PathBuf> {
+    let at = |suffix: &str| -> Vec<PathBuf> {
+        FOLDERS.iter().map(|folder| root.join(folder.trim_start_matches('/')).join(format!("fstab.{suffix}"))).collect()
+    };
+    for name in NAMED_BY {
+        let Some(suffix) = boot_value(boot_config, command_line, name) else { continue };
+        let tables = at(&suffix);
+        if tables.iter().any(|t| t.is_file()) {
+            return tables;
+        }
+    }
+    at(FALLBACK)
+}
+
+/// The value of `androidboot.<name>` the bootloader gives: in the boot
+/// configuration, written `androidboot.name = "value"`, or else on the
+/// kernel's command line, written `androidboot.name=value`.
+fn boot_value(boot_config: &str, command_line: &str, name: &str) -> Option<String> {
+    let key = format!("androidboot.{name}");
+    let configured = boot_config.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
+    });
+    configured
+        .or_else(|| command_line.split_whitespace().find_map(|word| word.strip_prefix(&key)?.strip_prefix('=').map(str::to_string)))
+        .filter(|v| !v.is_empty() && !v.contains('/'))
+}
+
+/// Where the phone's card slots are, as its own table gives them to vold:
+/// the device path in sysfs, a `*` standing for anything, of each entry
+/// vold manages as an SD card (`voldmanaged=sdcard…`), such as
+/// `/devices/platform/soc/8804000.sdhci/mmc_host*`. A phone without a slot
+/// has none.
+pub fn card_slots() -> Result<Vec<String>> {
+    Ok(slots_of(&table()?))
+}
+
+fn slots_of(entries: &[Entry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.extra("voldmanaged").is_some_and(|label| label.starts_with("sdcard")))
+        .map(|e| e.device.clone())
+        .collect()
 }
 
 /// What the phone's own table says about `mount_point`.
@@ -101,17 +170,37 @@ pub fn device(entry: &Entry) -> Result<String> {
 }
 
 /// Mount the partition `name` where and as the phone's own table mounts
-/// it, and say where. Whatever shows there already, as what an earlier run
-/// of the recovery service mounted does, is taken as it is.
+/// it, and say where. A partition the table mounts at more than one
+/// place is mounted at each, as the phone mounts it: the FP6
+/// has persist at /odm/persist from its first stage and at
+/// /mnt/vendor/persist, where its secure world's listener and its WLAN
+/// driver look, for the rest; the first place is said. Whatever shows at a
+/// place already, as what an earlier run of the recovery service mounted
+/// does, is taken as it is.
 pub fn mount(name: &str) -> Result<PathBuf> {
-    let entry = partition(name)?.with_context(|| format!("the phone's own table does not mount {name}"))?;
-    let at = PathBuf::from(&entry.mount_point);
-    if crate::mount::is_mount_point(&at)? {
-        return Ok(at);
+    let entries = places(table()?, name);
+    let first = entries.first().map(|e| PathBuf::from(&e.mount_point)).with_context(|| format!("the phone's own table does not mount {name}"))?;
+    for entry in entries {
+        let at = PathBuf::from(&entry.mount_point);
+        if crate::mount::is_mount_point(&at)? {
+            continue;
+        }
+        std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+        crate::mount::mount(Path::new(&device(&entry)?), &at, &entry.filesystem, &entry.options)?;
     }
-    std::fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-    crate::mount::mount(Path::new(&device(&entry)?), &at, &entry.filesystem, &entry.options)?;
-    Ok(at)
+    Ok(first)
+}
+
+/// The entries of `table` that mount the partition `name`: the first for
+/// each place it is mounted at, in the table's order.
+fn places(table: Vec<Entry>, name: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for entry in table.into_iter().filter(|e| names(e, name)) {
+        if !out.iter().any(|e| e.mount_point == entry.mount_point) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -161,9 +250,78 @@ mod tests {
         assert!(modem.extras.iter().any(|e| e == "slotselect"), "one of each slot");
     }
 
+    /// The FP6's boot configuration, as /proc/bootconfig
+    /// gives it (abridged).
+    const FP6_BOOT_CONFIG: &str = "androidboot.hardware = \"qcom\"\nandroidboot.bootdevice = \"1d84000.ufshc\"\nandroidboot.fstab_suffix = \"default\"\nandroidboot.slot_suffix = \"_b\"\n";
+
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("skyward-fstab-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vendor/etc")).unwrap();
+        std::fs::create_dir_all(dir.join("odm/etc")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_bootloaders_words_are_read_from_the_boot_configuration_or_the_command_line() {
+        assert_eq!(boot_value(FP6_BOOT_CONFIG, "", "fstab_suffix").as_deref(), Some("default"));
+        assert_eq!(boot_value(FP6_BOOT_CONFIG, "", "hardware").as_deref(), Some("qcom"));
+        assert_eq!(boot_value(FP6_BOOT_CONFIG, "", "hardware.platform"), None);
+        assert_eq!(boot_value(FP6_BOOT_CONFIG, "", "fstab"), None, "a shorter name is another word");
+        assert_eq!(boot_value("", "console=ttynull androidboot.hardware=qcom ro", "hardware").as_deref(), Some("qcom"));
+        assert_eq!(boot_value("androidboot.hardware = \"qcom\"\n", "androidboot.hardware=other", "hardware").as_deref(), Some("qcom"), "the boot configuration first");
+        assert_eq!(boot_value("androidboot.fstab_suffix = \"../x\"\n", "", "fstab_suffix"), None, "no name that leaves the folder");
+    }
+
+    #[test]
+    fn a_phone_told_a_suffix_reads_the_table_named_after_it() {
+        let root = scratch("suffix");
+        std::fs::write(root.join("vendor/etc/fstab.default"), "").unwrap();
+        std::fs::write(root.join("vendor/etc/fstab.emmc"), "").unwrap();
+        let got = files(&root, FP6_BOOT_CONFIG, "");
+        assert_eq!(got, [root.join("vendor/etc/fstab.default"), root.join("odm/etc/fstab.default")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_phone_told_no_suffix_reads_the_table_named_after_its_hardware() {
+        let root = scratch("hardware");
+        std::fs::write(root.join("odm/etc/fstab.qcom"), "").unwrap();
+        let config = "androidboot.hardware = \"qcom\"\n";
+        assert_eq!(files(&root, config, ""), [root.join("vendor/etc/fstab.qcom"), root.join("odm/etc/fstab.qcom")]);
+        assert_eq!(files(&root, "", ""), [root.join("vendor/etc/fstab.qcom"), root.join("odm/etc/fstab.qcom")], "as before, where nothing is said");
+        let told = "androidboot.fstab_suffix = \"none\"\nandroidboot.hardware = \"qcom\"\n";
+        assert_eq!(files(&root, told, "")[1], root.join("odm/etc/fstab.qcom"), "a suffix without a table is passed over, as Android passes it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_partition_is_mounted_at_each_place_the_table_lists_once() {
+        let table = entries(
+            "/dev/block/by-name/persist /odm/persist ext4 rw,noatime wait,first_stage_mount\n\
+/dev/block/bootdevice/by-name/persist /mnt/vendor/persist ext4 noatime,nosuid wait\n\
+/dev/block/bootdevice/by-name/userdata /data f2fs noatime latemount,wait\n\
+/dev/block/bootdevice/by-name/userdata /data mifs noatime latemount,wait\n",
+        );
+        let persist: Vec<String> = places(table.clone(), "persist").into_iter().map(|e| e.mount_point).collect();
+        assert_eq!(persist, ["/odm/persist", "/mnt/vendor/persist"], "as the FP6's own table has it, first stage first");
+        let data = places(table, "userdata");
+        assert_eq!(data.len(), 1, "one place, and the filesystem the phone tries first");
+        assert_eq!(data[0].filesystem, "f2fs");
+    }
+
     #[test]
     fn comments_and_short_lines_are_passed_over() {
         assert!(entries("# nothing\n\n/dev/x /y f2fs rw\n").is_empty());
         assert_eq!(entries(TABLE).len(), 3);
+    }
+
+    #[test]
+    fn the_card_slot_is_what_vold_manages_as_an_sd_card() {
+        let fp6 = "/dev/block/by-name/userdata /data f2fs noatime latemount,wait,check,formattable\n\
+/devices/platform/soc/8804000.sdhci/mmc_host*           /storage/sdcard1       vfat    nosuid,nodev                                         wait,voldmanaged=sdcard1:auto,encryptable=footer\n\
+/devices/platform/soc/*.ssusb/*.dwc3/xhci-hcd.*.auto*   /storage/usbotg        vfat    nosuid,nodev                                         wait,voldmanaged=usbotg:auto\n";
+        assert_eq!(slots_of(&entries(fp6)), ["/devices/platform/soc/8804000.sdhci/mmc_host*"], "the USB port's entry is not a card slot");
+        assert!(slots_of(&entries("/dev/block/by-name/userdata /data f2fs noatime wait\n")).is_empty(), "a phone without a slot");
     }
 }

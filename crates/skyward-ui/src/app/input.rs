@@ -6,8 +6,9 @@ use super::*;
 impl App {
     pub fn touch(&mut self, ev: Touch, f: &Fonts, now: u64) -> Vec<Effect> {
         // A finger on the dark panel lights nothing, as on the phone's own
-        // system, where the power key lights it.
-        if !self.display_on {
+        // system, where the power key lights it; nor does one while the
+        // recovery is starting (dev8.3).
+        if !self.display_on || self.starting {
             return Vec::new();
         }
         // A finger on the charging screen sends it away for the page, and
@@ -34,6 +35,7 @@ impl App {
                 self.adjusting = false;
                 self.dirty = true;
             }
+            self.chosen = None;
             self.drop_button();
             self.end_turn();
         }
@@ -320,14 +322,19 @@ impl App {
         self.dirty = true;
     }
 
-    /// A button went down. With the keys working the page, the volume keys
-    /// move the light from control to control and the power key works the
-    /// one lit as it comes back up; otherwise the first volume press lights
-    /// a control, and the power key turns the panel off. The power key and
+    /// A button went down. The volume keys choose a control, the first
+    /// press lighting one and each after moving the light; the power key
+    /// let go at once turns the panel off and locks it, and held
+    /// [`POWER_HOLD_MS`] works the control chosen as it comes up (dev8.1,
+    /// D-056 revisited). The power key and
     /// volume down together take a screenshot instead: whichever of the two
     /// goes down first waits [`CHORD_MS`] for the other, or until it is let
     /// go, and then does what it does alone, as pressed when it went down.
     pub fn key(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        // While the recovery starts the buttons do nothing (dev8.3).
+        if self.starting {
+            return Vec::new();
+        }
         // Any button stops a gliding page, and brings a sliding one to rest.
         self.fling = None;
         self.end_turn();
@@ -396,7 +403,7 @@ impl App {
 
     /// What a button that went down `at` does on its own, `now`: a key
     /// held is timed from when it went down, the screen goes off from now.
-    fn key_down(&mut self, key: Key, at: u64, now: u64) -> Vec<Effect> {
+    fn key_down(&mut self, key: Key, at: u64, _now: u64) -> Vec<Effect> {
         match key {
             Key::Back => {
                 self.button = Some((key, Press::Spent));
@@ -409,25 +416,22 @@ impl App {
             }
             // A press before the page it lands on is drawn is lost, rather
             // than taken for one on nothing.
-            Key::Power if self.keys && self.frame.is_none() => {
+            Key::Power if self.frame.is_none() => {
                 self.button = Some((key, Press::Spent));
                 Vec::new()
             }
             Key::Power => {
                 self.dirty = true;
-                match self.keys.then(|| self.lit()).flatten() {
+                let lit = self.keys.then(|| self.lit()).flatten();
+                match lit.filter(|s| self.chosen == Some((s.stop, s.group))) {
                     // Held on a swipe-to-confirm control, the key slides
                     // its knob along as a finger would.
                     Some(Spot { stop: Stop::Hit(Action::Confirm(which)), rect, .. }) => {
                         self.button = Some((key, Press::Slide { which, track: rect, at }))
                     }
-                    Some(spot) => self.button = Some((key, Press::Power { spot, at })),
-                    // Turning the screen off, the key ticks the motor.
-                    None => {
-                        self.button = Some((key, Press::Spent));
-                        self.sleep(now);
-                        return vec![Effect::Ticks];
-                    }
+                    // On the control chosen, or on none: what it does is
+                    // known as it comes up, by how long it was held.
+                    spot => self.button = Some((key, Press::Power { spot, at, ready: false })),
                 }
                 Vec::new()
             }
@@ -439,6 +443,9 @@ impl App {
     /// partner in a screenshot came, the key waiting for it first does what
     /// it does alone.
     pub fn key_up(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        if self.starting {
+            return Vec::new();
+        }
         let mut fx = match self.chord {
             Some((first, _)) if first == key => self.let_chord_go(now),
             _ => Vec::new(),
@@ -449,15 +456,50 @@ impl App {
         }
         self.button = None;
         self.dirty = true;
+        let l = self.state.lang;
+        // The fastboot page is worked as the phone's own fastboot is
+        // (dev8.2): volume to choose, power to take the choice as it comes
+        // up, however long it was held; nothing chosen, it chooses, and
+        // with nothing to choose it turns the panel off.
+        if self.screen() == Screen::Fastboot {
+            match press {
+                Press::Power { spot: Some(spot), .. } => fx.extend(self.work(spot, now)),
+                Press::Power { spot: None, .. } => {
+                    if self.light_up().is_none() {
+                        self.sleep(now);
+                        fx.push(Effect::Ticks);
+                    }
+                }
+                Press::Slide { which, track, .. } => self.let_knob_go(which, track),
+                Press::Volume { .. } | Press::Spent => {}
+            }
+            return fx;
+        }
         match press {
-            Press::Power { spot, .. } => fx.extend(self.work(spot, now)),
+            // Let go at once: the panel goes off and is locked, ticking the
+            // motor, whatever was chosen.
+            Press::Power { at, .. } | Press::Slide { at, .. } if now.saturating_sub(at) < POWER_TAP_MS => {
+                if let Press::Slide { which, track, .. } = press {
+                    self.let_knob_go(which, track);
+                }
+                self.sleep(now);
+                fx.push(Effect::Ticks);
+            }
+            // Held past the phone's own forced restart's start: nothing.
+            Press::Power { at, .. } if now.saturating_sub(at) >= POWER_RESET_MS => {}
+            Press::Slide { which, track, at } if now.saturating_sub(at) >= POWER_RESET_MS => self.let_knob_go(which, track),
+            Press::Power { spot: Some(spot), at, .. } if now.saturating_sub(at) >= POWER_HOLD_MS => fx.extend(self.work(spot, now)),
+            // Let go too soon, or held with nothing chosen: what the key
+            // does, said long enough to read (dev8.2).
+            Press::Power { spot: Some(_), .. } => self.say_long(fmt::power_hint(l, fmt::PowerHint::Hold), now),
+            Press::Power { spot: None, .. } => self.say_long(fmt::power_hint(l, fmt::PowerHint::Choose), now),
             Press::Slide { which, track, .. } => {
                 let done = self.state.confirm > SLID;
                 self.let_knob_go(which, track);
                 if done {
                     fx.extend(self.confirmed(which, now));
                 } else {
-                    self.say(self.state.lang.pick(texts::toast::HOLD_POWER), now);
+                    self.say_long(fmt::power_hint(l, fmt::PowerHint::Swipe), now);
                 }
             }
             Press::Volume { .. } | Press::Spent => {}

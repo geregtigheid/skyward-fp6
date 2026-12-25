@@ -21,7 +21,17 @@ pub enum Wipe {
     Logs,
     /// The updates the system downloaded.
     Updates,
+    /// Advanced: the users' own files in internal storage, its apps'
+    /// folders, the shared obb folder and Skyward's folder kept.
+    MediaAdvanced,
+    /// Advanced: the data partition but its keys, the secure world's, the
+    /// users' own files and the backups.
+    DataPreserveKeys,
 }
+
+/// What the Advanced wipe page offers, in the order it lists them; none of
+/// it on the Classic one.
+pub const ADVANCED_WIPES: [Wipe; 3] = [Wipe::AppData, Wipe::MediaAdvanced, Wipe::DataPreserveKeys];
 
 /// What the wipe page offers, in the order it lists them.
 pub const WIPES: [Wipe; 9] =
@@ -43,6 +53,10 @@ pub enum Part {
     Art,
     Logs,
     Updates,
+    /// Internal storage's users' files, the apps' folders and backups kept.
+    MediaKept,
+    /// The data partition, its keys and the users' files kept.
+    DataKeepingKeys,
 }
 
 /// Erasing as its page shows it.
@@ -161,7 +175,8 @@ mod tests {
         assert_eq!(app.screen(), Screen::Erase, "there is nothing to go back to");
         app.erase_at(Part::Metadata);
         assert_eq!(app.state.erase.done, 1);
-        press(&mut app, Key::Power, 0);
+        app.frame(&f, &i);
+        assert_eq!(press(&mut app, Key::Power, 0), vec![Effect::Ticks], "with nothing on the page to light, power turns the panel off");
         assert!(!app.display_on());
         app.erase_ended(Err(EraseStop::Failed(Part::Metadata, "make_f2fs ended with exit status: 1".into())), 1000);
         assert!(app.display_on(), "what comes next is the user's to choose");
@@ -183,10 +198,17 @@ mod tests {
         assert_eq!(app.state.data, Data::Closed, "the data partition was not part of it");
     }
 
+    /// The Classic wipe page, or the Advanced, as the home page opens it.
+    fn wiping(advanced: bool, f: &Fonts, i: &DeviceInfo) -> App {
+        let mut app = opened(Screen::WipeModes, f, i);
+        tap(&mut app, f, i, Action::WipeMode(advanced));
+        app
+    }
+
     #[test]
     fn the_wipe_page_erases_everything_or_the_parts_chosen() {
         let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Wipe, &f, &i);
+        let mut app = wiping(false, &f, &i);
         let chosen = |app: &App| WIPES.iter().zip(app.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect::<Vec<_>>();
         assert!(swipe(&mut app, &f, &i, Confirm::Wipe).is_empty(), "nothing is chosen at first");
         for part in [Wipe::Updates, Wipe::Logs, Wipe::Art, Wipe::SystemCaches, Wipe::AppCaches, Wipe::Media, Wipe::AppData] {
@@ -206,10 +228,72 @@ mod tests {
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Wipe), vec![Effect::Wipe(vec![Wipe::All])]);
     }
 
+    /// Wiping opens either way from the home page's Wipe, each with nothing
+    /// ticked or slid, and goes back to the choice of ways.
+    #[test]
+    fn wipe_opens_the_classic_or_the_advanced_way_each_afresh() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::WipeModes, &f, &i);
+        let offered: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert_eq!(offered[..2], [Action::WipeMode(false), Action::WipeMode(true)]);
+        tap(&mut app, &f, &i, Action::WipeMode(false));
+        assert_eq!(app.screen(), Screen::Wipe);
+        let offered: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert!(!offered.iter().any(|a| matches!(a, Action::Open(Screen::AdvancedWipe) | Action::WipeMode(_))), "the Classic page leads nowhere else: {offered:?}");
+        tap(&mut app, &f, &i, Action::WipeItem(Wipe::Media));
+        app.state.confirm = 0.6;
+        app.key(Key::Back, 0);
+        assert_eq!(app.screen(), Screen::WipeModes);
+        tap(&mut app, &f, &i, Action::WipeMode(true));
+        assert_eq!((app.screen(), app.state.confirm), (Screen::AdvancedWipe, 0.0));
+        assert!(!app.state.wipe.contains(&true), "nothing ticked the Classic way is carried over");
+        tap(&mut app, &f, &i, Action::AdvancedWipePart(2));
+        app.key(Key::Back, 0);
+        tap(&mut app, &f, &i, Action::WipeMode(false));
+        assert!(!app.state.advanced_wipe.contains(&true), "nor the Advanced way");
+        app.key(Key::Back, 0);
+        app.key(Key::Back, 0);
+        assert_eq!(app.screen(), Screen::Home);
+    }
+
+    /// The Classic wipe page lists none of the Advanced choices; the
+    /// Advanced page erases the apps' data, the users' own files or the
+    /// data partition but its keys, warning before the last.
+    #[test]
+    fn the_advanced_wipe_page_erases_what_it_ticks_and_warns_of_the_data_partition() {
+        let (f, i) = (fonts(), info());
+        let mut app = wiping(false, &f, &i);
+        let offered: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        for w in [Wipe::MediaAdvanced, Wipe::DataPreserveKeys] {
+            assert!(!offered.contains(&Action::WipeItem(w)) && !WIPES.contains(&w), "the Classic page is as it was");
+        }
+        let mut app = wiping(true, &f, &i);
+        assert_eq!(app.screen(), Screen::AdvancedWipe);
+        let offered: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert_eq!(offered[..3], [Action::AdvancedWipePart(0), Action::AdvancedWipePart(1), Action::AdvancedWipePart(2)]);
+        assert!(swipe(&mut app, &f, &i, Confirm::AdvancedWipe).is_empty(), "nothing is chosen at first");
+        // A warning shown moves what is under it down the page.
+        let track = |app: &mut App| app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Confirm(Confirm::AdvancedWipe)).unwrap().rect.y;
+        tap(&mut app, &f, &i, Action::AdvancedWipePart(1));
+        let unwarned = track(&mut app);
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::AdvancedWipe), vec![Effect::Wipe(vec![Wipe::MediaAdvanced])]);
+        tap(&mut app, &f, &i, Action::AdvancedWipePart(2));
+        assert!(track(&mut app) > unwarned + 40.0, "the data partition is not erased unwarned");
+        tap(&mut app, &f, &i, Action::AdvancedWipePart(0));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::AdvancedWipe), vec![Effect::Wipe(vec![Wipe::AppData, Wipe::MediaAdvanced, Wipe::DataPreserveKeys])], "in the order listed");
+        let first = |app: &mut App, part: Part| {
+            app.erase_started(false, false, vec![part]);
+            app.erase_ended(Ok(()), 0);
+            app.frame(&f, &i).hits.first().map(|h| h.rect.y).unwrap()
+        };
+        let media = first(&mut app, Part::MediaKept);
+        assert!(first(&mut app, Part::DataKeepingKeys) > media + 40.0, "and is warned of again once erased");
+    }
+
     #[test]
     fn the_cache_partition_is_offered_only_on_a_phone_that_has_one() {
         let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Wipe, &f, &i);
+        let mut app = wiping(false, &f, &i);
         let offered = |app: &mut App| app.frame(&f, &i).hits.iter().any(|h| h.action == Action::WipeItem(Wipe::Cache));
         assert!(!offered(&mut app));
         app.state.cache_partition = true;
@@ -229,8 +313,9 @@ mod tests {
         assert_eq!(app.state.erase.progress, Some((30, 120)));
         app.erase_at(Part::Art);
         assert_eq!(app.state.erase.progress, None, "the next part starts from nothing");
+        app.frame(&f, &i);
         press(&mut app, Key::Power, 0);
-        assert!(!app.display_on());
+        assert!(!app.display_on(), "with nothing on the page to light, power turns the panel off");
         app.erase_ended(Ok(()), 1000);
         assert!(app.display_on(), "how it ended waits to be read");
         assert_eq!(app.state.data, Data::Closed, "the data partition itself stays");

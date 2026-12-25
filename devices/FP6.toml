@@ -1,0 +1,180 @@
+[device]
+codename = "FP6"
+brand = "Fairphone"
+# The Fairphone (Gen. 6) and (Gen. 6+) run the same firmware, codename FP6,
+# and both report "Fairphone 6" and the SoC SM7635; they differ in RAM (8 or
+# 12 GB) and chipset (Snapdragon 7s Gen 3 or 7s Gen 4). The About page and
+# the name file transfer gives the computer name the family, as this file
+# cannot tell which one it runs on (short enough for the About page's
+# title). The port was tried on a Gen. 6+.
+model = "Fairphone (Gen. 6 / 6+)"
+ab = true
+soc = { hans = "第三代/第四代骁龙®7s移动平台", hant = "Snapdragon® 7s Gen 3 / Gen 4 行動平台", en = "Snapdragon® 7s Gen 3 / Gen 4 Mobile Platform" }
+# FP6.QREL.16.115.0 on the build this was made on.
+os_version_prop = "ro.build.display.id"
+
+# The BOE AMOLED on Novatek's NT37705, a command-mode DSI panel: 1116 by
+# 2484 at 480 dpi, as the stock system reads it (wm size, wm density).
+# How round its corners are has not been measured; the pages slide in with
+# square corners until it is. Its node in the device tree gives only
+# Qualcomm's whole range (qcom,mdss-brightness-max-level 4094), and the
+# stock system's display configuration (vendor/etc/displayconfig) starts
+# high brightness mode at 0.85 of it, which its slider does not reach.
+[display]
+width = 1116
+height = 2484
+density = 480
+diagonal = 6.31
+corner_radius = 0
+normal_brightness = 0.85
+
+# The touchscreen: ESWIN's EPH86XX over SPI (spi0.0), whose driver is in
+# vendor_dlkm and is left out of what the first stage loads for a
+# recovery. The controller keeps its firmware; the driver compares it with
+# EPH86XX_fw.bin and updates nothing when they are the same version. The
+# device tree describes Goodix and Focaltech panels too, for other builds
+# of the phone; only ESWIN's answers on this one.
+#
+# Its driver sleeps ten seconds as it starts (msleep(10000) at the top of
+# eph_probe, in Fairphone's sources), which is left as it is: the module
+# loads in the background, and the pages wait for the touchscreen it
+# brings rather than for everything after it (dev8.3).
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+background = ["eswin_ts"]
+
+# The firmware of the WLAN subsystem and of the apps the secure world
+# loads is on the modem partition, which the phone mounts at
+# /vendor/firmware_mnt and its own recovery leaves unmounted.
+[firmware]
+partition = "modem"
+
+# The persist partition, which the phone mounts at /odm/persist and at
+# /mnt/vendor/persist and its own recovery leaves unmounted: the secure
+# world's listener keeps its files there, and the WLAN driver's MAC address
+# is there, reached through a link the vendor partition keeps.
+[partitions]
+mounted = ["persist"]
+# What the recovery never writes, neither slot of it: the bootloader's
+# chain, the secure world's and the firmware the bootloader locks as
+# critical (Qualcomm's list of critical partitions, those the phone has),
+# with what of the phone's own records it keeps once: its lock state, the
+# DDR training, the factory reset protection. Only fastboot of the
+# bootloader writes these, with flashing unlock_critical. modem, dsp and
+# bluetooth are left writable: fastboot writes them back without it.
+protected = [
+    "xbl", "xbl_config", "xbl_ramdump", "abl", "tz", "hyp", "devcfg",
+    "keymaster", "aop", "aop_config", "cpucp", "cpucp_dtb", "shrm", "uefi",
+    "uefisecapp", "qupfw", "imagefv", "multiimgoem", "multiimgqti",
+    "featenabler", "qweslicstore", "pvmfw", "bootsys",
+    "devinfo", "ddr", "cdt", "frp", "secdata", "storsec", "apdp", "apdpb",
+    "uefivarstore", "keystore", "toolsfv", "spunvm", "xbl_sc_logs",
+    "xbl_sc_test_mode",
+]
+
+# The audio DSP, which serves the charger and the battery's fuel gauge
+# through pmic_glink, with the protection domain mapper that tells
+# pmic_glink where the charger's service runs: the phone's own init starts
+# both at early-boot (init.qti.kernel.rc, init.target.rc), the DSP through
+# /sys/kernel/boot_adsp, which adsp_loader_dlkm of the audio stack makes and
+# a recovery does not load. The DSP is started here through its remote
+# processor, as adsp_loader starts it; without it the kernel lists no
+# power supply and the battery is not known. Whatever comes of it is told
+# in the kernel log, and nothing after it waits on it.
+# Both start early (dev8.3): the health service the recovery's init starts
+# looks for the battery for ten seconds before it registers, and the
+# recovery waits for it to register again once it tells the service
+# directory of the phone's services. Started after that, the DSP brought
+# the battery only once both waits had run out (dev8.2: 14.9 → 24.9 s).
+[[service]]
+path = "/vendor/bin/pd-mapper"
+libraries = ["/system/lib64", "/vendor/lib64"]
+user = "system"
+groups = ["system"]
+early = true
+
+[[service]]
+path = "/vendor/bin/sh"
+args = ["-c", "for r in /sys/class/remoteproc/remoteproc*; do [ \"$(cat $r/name)\" = 3000000.remoteproc-adsp ] || continue; echo \"skyward: adsp $r was $(cat $r/state)\" > /dev/kmsg; [ \"$(cat $r/state)\" = running ] || echo start > $r/state; echo \"skyward: adsp $r is $(cat $r/state)\" > /dev/kmsg; done; true"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+oneshot = true
+user = "root"
+groups = ["root"]
+early = true
+
+# What the phone's own init runs once the system has started (service
+# kernel-post-boot in init.qti.kernel.rc): it hands the CPU clusters to
+# WALT and lets idle CPUs power down. The kernel starts them on the
+# performance governor (cpufreq.default_governor=performance).
+[[service]]
+path = "/vendor/bin/sh"
+args = ["/vendor/bin/init.kernel.post_boot.sh"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+oneshot = true
+user = "root"
+groups = ["root", "system", "wakelock", "graphics"]
+
+# WLAN: Qualcomm's WCN6750, its firmware run by the WPSS remote processor,
+# driven by qca_cld3_qca6750 over icnss2, which starts the processor as it
+# probes. The vendor's cfg80211 asks for rfkill, one of the kernel's own
+# modules in system_dlkm, which the system loads before any of the
+# vendor's. The driver reads its settings and the MAC address through
+# links the vendor partition keeps in its firmware folder, into
+# /vendor/etc/wifi and into persist.
+[wlan]
+modules = ["rfkill", "qca_cld3_qca6750"]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connectivitycheck.gstatic.com/generate_204"
+
+# The partitions a backup of the baseband and EFS takes: the baseband's
+# settings, with the IMEI, and the sensors' calibration. And what of the
+# data partition the secure world keeps in step with itself, which a backup
+# leaves out and a restore, of any backup, leaves as the phone has it: its
+# own storage and its apps' data; and the face templates the vendor's face
+# service keeps beside the fingerprints' (vendor_de/*/fpdata, which every
+# phone's backup leaves out), a user's own.
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+# persist is backed up whole, and never restored by the recovery: its
+# calibration and the secure world's files in it are the phone's own, and
+# an older copy written back may undo what the secure world keeps in step.
+# Should it ever need restoring, that is done by hand, after a look at it.
+never_restored = ["persist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor_de/*/facedata",
+]
+
+# Where the phone's own programs keep logs and dumps in the data partition.
+[wipe]
+logs = [
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+]
+
+# The stock recovery's SELinux policy is enforced, and leaves the
+# recovery's domain none of what Skyward does: it may not load modules,
+# run the secure world's programs (qseecomd, the key and credential
+# services), open the TEE's nodes or set up the device mapper, and adbd
+# may not become su. The recoveries Skyward was first built for do not
+# enforce theirs; this one is made the same.
+[selinux]
+permissive = ["*"]
+
+# The stock build the recovery is made on: FP6.QREL.16.115.0 (Android 16),
+# whose factory package on Fairphone's download server keeps the recovery
+# partition the recovery is built on top of as images/recovery.img. The
+# packer takes that one file out of the package on the server;
+# scripts/build_fp6.sh takes it out of a copy of the package on the
+# computer instead, when it is given one. Fairphone's later builds are not
+# taken: the recovery was tried on this one.
+[stock]
+version = "FP6.QREL.16.115.0"
+package = "https://android-builds.fairphone.com/FP6/A16/FP6.QREL.16.115.0.20261009120337_WS1R-factory.zip"
+recovery = "d6181447f050d2ca3f5f0c103d787d4cda3be42c2791237547bc20b782adcbb4"

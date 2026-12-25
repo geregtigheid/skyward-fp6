@@ -59,6 +59,7 @@ mod terminal;
 mod testing;
 mod update;
 mod wipe;
+mod warnings;
 mod wlan;
 
 pub use backup::*;
@@ -75,6 +76,7 @@ pub use relabel::*;
 pub use skyward::*;
 pub use state::*;
 pub use systems::*;
+pub use warnings::*;
 pub use terminal::*;
 pub use update::*;
 pub use wipe::*;
@@ -190,6 +192,23 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    /// A restore that did not end, which keeps the phone in the recovery:
+    /// why, and restoring again, its log, or starting the system all the
+    /// same.
+    RestoreUnfinished,
+    /// The date and time: how they are known, and setting them by hand,
+    /// typed on the screen's keyboard.
+    SetTime,
+    /// The Advanced wipe: the apps' data, the users' own files, or the data
+    /// partition but its keys.
+    AdvancedWipe,
+    /// Wiping the Classic way or the Advanced, as the home page's Wipe
+    /// opens it.
+    WipeModes,
+    /// What may be wrong with what a microSD card or a USB drive holds:
+    /// what may not have been written out, and a place not safe to take
+    /// out (dev8.3).
+    StorageWarnings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,8 +224,13 @@ pub enum Confirm {
     FactoryReset,
     /// Delete the entry the file page shows.
     DeleteEntry,
-    /// Delete the backup the restore page shows.
+    /// Delete the backup the restore page shows, or the one just made that
+    /// did not pass its check.
     DeleteBackup,
+    /// Start the system all the same, a restore not ended.
+    StartAnyway,
+    /// Erase what the Advanced wipe page has ticked.
+    AdvancedWipe,
     /// Install the update that waits to be agreed to.
     Install,
     /// Install an update that erases all user data after it.
@@ -249,6 +273,8 @@ pub enum Action {
     Slider(Slider),
     /// Mount or unmount the mount page's partition at this index.
     MountToggle(usize),
+    /// Unmount the card, or a USB drive, for it to be taken out.
+    Eject(Place),
     /// A swipe-to-confirm track; dragging the knob to the far end confirms.
     Confirm(Confirm),
     /// The pattern grid on the unlock page.
@@ -338,6 +364,31 @@ pub enum Action {
     /// Ask to delete the entry the file page shows, or the backup the
     /// restore page shows; a swipe then confirms.
     AskDelete,
+    /// Check the backup the restore page shows again.
+    CheckBackup,
+    /// Restore the parts a restore that did not end was writing again,
+    /// from the same backup, internal storage mirrored or merged.
+    RetryRestore(bool),
+    /// Show or hide the log of a restore that did not end.
+    RestoreLog,
+    /// The user has read the storage warning of this id (dev8.3).
+    ReadWarning(u64),
+    /// Ask to start the system with a restore not ended; a swipe then
+    /// confirms.
+    AskStartAnyway,
+    /// The user's answer about an entry a restore could not put back.
+    Answer(Answer),
+    /// Tick a choice of the Advanced wipe page, by its place in
+    /// [`ADVANCED_WIPES`].
+    AdvancedWipePart(usize),
+    /// Restore the Classic way, or the Advanced.
+    RestoreMode(bool),
+    /// Restore internal storage mirrored, or merged.
+    MediaMirror(bool),
+    /// Wipe the Advanced way, or the Classic, nothing ticked of either.
+    WipeMode(bool),
+    /// Whether to take away what mirroring takes, as the restore asks.
+    MirrorGo(bool),
     /// How to go on when a name is taken where an entry goes.
     Resolve(ClashChoice),
     /// Stop giving the data partition's files their labels.
@@ -449,6 +500,9 @@ pub enum Effect {
     Cancel,
     /// Read the slot's partitions for the mount page, which has just opened.
     ReadMounts,
+    /// Unmount the card, or a USB drive, for it to be taken out, telling
+    /// how it went with [`App::ejected`].
+    Eject(Place),
     /// Read what the boot control holds of the slots, telling it with
     /// [`App::set_boot_slots`].
     ReadSlots,
@@ -558,15 +612,30 @@ pub enum Effect {
     Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
-    Restore { place: Place, name: String, parts: [bool; 5] },
+    Restore { place: Place, name: String, parts: [bool; 5], mirror: bool },
     /// Look for backups in the places that can be read, telling what is
     /// found with [`App::set_backups`].
-    FindBackups { storage: bool, usb: bool },
+    FindBackups { storage: bool, usb: bool, card: bool },
     /// Delete the backup in the folder `name` of `place`, telling how it
     /// went with [`App::backup_deleted`].
     DeleteBackup { place: Place, name: String },
     /// Stop the backup under way, or the check before a restore.
     StopBackup,
+    /// Check the backup in the folder `name` of `place` again, telling how
+    /// it goes as a backup does.
+    CheckBackup { place: Place, name: String },
+    /// Start the system with a restore not ended: its mark goes from misc,
+    /// its note is kept aside.
+    StartAnyway,
+    /// The user's answer about an entry the restore under way could not
+    /// put back, which it waits for.
+    Answer(Answer),
+    /// Set the system clock to this Unix time, set by hand, and keep it
+    /// against the RTC; how it went comes back with [`App::set_clock`].
+    SetTime(i64),
+    /// Whether to take away what mirroring internal storage takes, which
+    /// the restore under way waits for.
+    MirrorGo(bool),
     /// Read where the update stands, telling it with [`App::set_update`].
     ReadUpdate,
     /// Turn the WLAN on or off; how it stands comes back with
@@ -639,19 +708,26 @@ enum Press {
     /// A volume key, moving the light down the page or up it, and again at
     /// `next`.
     Volume { down: bool, next: u64 },
-    /// The power key on the control lit, from `at`, which it works as it
-    /// comes up; held long enough over an entry of the file manager, it
-    /// opens what can be done with the entry, as a long press does.
-    Power { spot: Spot, at: u64 },
+    /// The power key, from `at`, on the control chosen with the volume
+    /// keys or on none: let go at once, it turns the panel off; held
+    /// [`POWER_HOLD_MS`], `ready`, it works the control chosen as it comes
+    /// up.
+    Power { spot: Option<Spot>, at: u64, ready: bool },
     /// The power key on a swipe-to-confirm control, whose knob slides along
     /// its track at `track` from `at` while the key is held; let go once
-    /// it has slid far enough, the control confirms.
+    /// it has slid the whole way, the control confirms.
     Slide { which: Confirm, track: Rect, at: u64 },
     /// Done with: nothing more comes of it until it is let go.
     Spent,
 }
 
 const TOAST_MS: u64 = 2000;
+
+/// How long a long message shows: a second and a half, and some 70 ms a
+/// character, at least as long as any message and at most 12 s.
+pub(super) fn reading_ms(text: &str) -> u64 {
+    (1500 + 70 * text.chars().count() as u64).clamp(TOAST_MS, 12_000)
+}
 /// How long a text field's cursor shows and then hides, as the stock
 /// fields blink it.
 const BLINK_MS: u64 = 500;
@@ -765,8 +841,19 @@ const CHORD_MS: u64 = 150;
 /// How far along its track the knob of a swipe-to-confirm control has to
 /// be let go to confirm.
 const SLID: f32 = 0.9;
-/// How long the power key held takes the knob the whole way along.
-const SLIDE_MS: u64 = 700;
+/// dev8.1 (D-056 revisited by the owner): the power key on the lit panel,
+/// let go sooner than this, turns the panel off and locks it: a finger or
+/// a volume key on the dark panel does nothing, and the power key only
+/// lights it again.
+const POWER_TAP_MS: u64 = 600;
+/// Held this long on the control chosen with the volume keys, the power key
+/// works it as it comes up, the light on it strengthening and the motor
+/// ticking once it is held long enough; a swipe-to-confirm control's knob
+/// slides the whole way in this time. One hold works one control.
+const POWER_HOLD_MS: u64 = 3000;
+/// Held this long, the power key is taken for the phone's own forced
+/// restart, at about ten seconds: let go after this, it works nothing.
+const POWER_RESET_MS: u64 = 8000;
 /// The response, in seconds, of the spring the page scrolls on to show
 /// the control the keys moved to.
 const SEEK_PERIOD: f32 = 0.35;
@@ -1068,6 +1155,13 @@ pub struct App {
     /// The keys are working the pages: the control they are on is lit. A
     /// touch puts the light out, and a volume key brings it back.
     keys: bool,
+    /// The control the user chose with the keys on the page shown: one a
+    /// volume key lit or moved the light to, or a power press lit. The
+    /// power key works only that control while it is the one lit; a
+    /// control lit by the pages themselves, as the first in view on a page
+    /// just opened or in the place of one gone, is lit by a first press
+    /// and worked by the next. Another page, or a finger, unchooses it.
+    chosen: Option<(Stop, Group)>,
     /// The button held down, and what holding it does.
     button: Option<(Key, Press)>,
     /// The first of the power key and volume down gone down, waiting for
@@ -1109,6 +1203,22 @@ pub struct App {
     /// When leaving the editor with its changes unsaved was last warned
     /// of: going back again while the warning shows leaves without them.
     unsaved_warned: Option<u64>,
+    /// What the pages had to put right that the runtime is to log, not yet
+    /// taken (dev8.3): a page left out whose state was gone.
+    notes: Vec<String>,
+    /// A page the user was on, or was going back to, was left out as its
+    /// state was gone: the user is told at the next tick (dev8.3).
+    page_gone: bool,
+    /// The recovery is still starting, its touchscreen to come: the screen
+    /// says so, and touches and keys do nothing, until the runtime says the
+    /// pages are to be used (dev8.3).
+    starting: bool,
+    /// The last id given a storage warning; whether the warnings changed
+    /// since the runtime last kept them; and the warning being told, with
+    /// what was said and until when (dev8.3).
+    warning_ids: u64,
+    warnings_dirty: bool,
+    telling: Option<(u64, String, u64)>,
     /// The About page field's dither, made for the screen once.
     dither: Option<glow::Dither>,
     toast: Option<(String, u64)>,
@@ -1209,6 +1319,7 @@ impl App {
             // The touchscreen may run from the partitions fastboot leaves
             // out, so its page starts worked with the keys.
             keys: start == Screen::Fastboot,
+            chosen: None,
             button: None,
             chord: None,
             seek: None,
@@ -1223,6 +1334,12 @@ impl App {
             button_chip: None,
             shell_folder: "/".into(),
             unsaved_warned: None,
+            notes: Vec::new(),
+            page_gone: false,
+            starting: false,
+            warning_ids: 0,
+            warnings_dirty: false,
+            telling: None,
             dither: None,
             toast: None,
             drag: Drag::Idle,
@@ -1330,7 +1447,7 @@ impl App {
         };
         let repeat = match self.button {
             Some((_, Press::Volume { next, .. })) => Some(next),
-            Some((_, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(_)), .. }, at })) => Some(at + LONG_PRESS_MS),
+            Some((_, Press::Power { spot: Some(_), at, ready: false })) if self.screen() != Screen::Fastboot => Some(at + POWER_HOLD_MS),
             _ => None,
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
@@ -1350,7 +1467,8 @@ impl App {
     /// it is dimming, when it goes off.
     fn idle_due(&self) -> Option<u64> {
         let (active, after) = (self.active?, SCREEN_OFF[self.state.screen_off]?);
-        if !self.display_on {
+        // A question waiting for the user keeps the panel lit.
+        if !self.display_on || self.asking() {
             return None;
         }
         Some(if self.bright.on { active + after - dim_span(after) } else { active + after })
@@ -1362,6 +1480,9 @@ impl App {
     /// deadline goes away.
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
+        if std::mem::take(&mut self.page_gone) {
+            self.say(self.state.lang.pick(texts::toast::PAGE_GONE), now);
+        }
         // The key waiting for its partner in a screenshot, left alone long
         // enough, does what it does alone.
         if self.chord.is_some_and(|(_, at)| now >= at + CHORD_MS) {
@@ -1376,14 +1497,20 @@ impl App {
             self.drag = Drag::Held;
             fx.extend(self.held_entry(i));
         }
-        if let Some((key, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(i)), .. }, at })) = self.button
-            && now >= at + LONG_PRESS_MS
+        // The power key held long enough on the control chosen: the light
+        // strengthens and the motor ticks, and letting go works it.
+        if let Some((key, Press::Power { spot: Some(spot), at, ready: false })) = self.button
+            && now >= at + POWER_HOLD_MS
+            && self.screen() != Screen::Fastboot
         {
-            self.button = Some((key, Press::Spent));
-            fx.extend(self.held_entry(i));
+            self.button = Some((key, Press::Power { spot: Some(spot), at, ready: true }));
+            self.dirty = true;
+            if self.state.vibrate {
+                fx.push(Effect::Haptic);
+            }
         }
         let active = *self.active.get_or_insert(now);
-        if let (true, Some(after)) = (self.display_on, SCREEN_OFF[self.state.screen_off]) {
+        if let (true, Some(after), false) = (self.display_on, SCREEN_OFF[self.state.screen_off], self.asking()) {
             let idle = now.saturating_sub(active);
             if idle >= after {
                 self.sleep(now);
@@ -1417,6 +1544,7 @@ impl App {
             self.toast = None;
             self.dirty = true;
         }
+        self.tell_warnings(now);
         if self.blink_at(now).is_some_and(|(on, _)| on != self.caret_shown) || self.morph.is_some() || self.turn.is_some() {
             self.dirty = true;
         }
@@ -1477,7 +1605,7 @@ impl App {
         }
         // The power key held on a swipe-to-confirm control slides its knob.
         if let Some((_, Press::Slide { which, track, at })) = self.button {
-            let along = (now.saturating_sub(at) as f32 / SLIDE_MS as f32).min(1.0);
+            let along = (now.saturating_sub(at) as f32 / POWER_HOLD_MS as f32).min(1.0);
             if along != self.state.confirm {
                 self.state.confirm = along;
                 self.knob = Some((which, track));

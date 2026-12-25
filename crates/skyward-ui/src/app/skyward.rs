@@ -90,6 +90,7 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
 
+    #[cfg(feature = "self-update")]
     fn skyward_newest(newer: bool) -> Newest {
         Newest {
             version: "0.1.4".into(),
@@ -105,6 +106,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "self-update")]
     fn skyward_updates_from_its_newest_release_and_its_page_stays_until_the_build_is_in() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
@@ -148,6 +150,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "self-update")]
     fn the_skyward_page_asks_github_as_it_opens_once_a_network_is_joined() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
@@ -162,5 +165,24 @@ mod tests {
         assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::UpdateSkyward), "nothing newer to update to");
         app.key(Key::Back, 0);
         assert!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)).is_empty(), "an answer heard is not asked again");
+    }
+
+    /// The FP6 build offers no update of Skyward from GitHub: not in the
+    /// settings, not in search, not on joining a network, and an action
+    /// asking for it does nothing.
+    #[test]
+    #[cfg(not(feature = "self-update"))]
+    fn the_fp6_build_never_updates_skyward_from_github() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        app.state.recovery_partitions = true;
+        app.state.wlan = Some(Default::default());
+        app.refresh();
+        assert!(!app.state.offers(Screen::SkywardUpdate));
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Open(Screen::SkywardUpdate)), "not in the settings");
+        assert!(crate::search::find_on("skyward", Lang::En, |s| app.state.offers(s)).is_empty(), "nor found by search");
+        for action in [Action::CheckSkyward, Action::UpdateSkyward, Action::Open(Screen::SkywardUpdate)] {
+            assert!(!app.act(action, 0).contains(&Effect::CheckSkyward), "{action:?} asks nothing");
+        }
     }
 }

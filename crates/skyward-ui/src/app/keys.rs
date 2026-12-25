@@ -68,17 +68,28 @@ impl App {
         }
         if self.keys {
             self.step(down, now);
+            self.chosen = self.lit().map(|s| (s.stop, s.group));
             return Vec::new();
         }
+        self.light_up();
+        Vec::new()
+    }
+
+    /// Light the control the keys were last on if it shows, or else the
+    /// first in view, and take it for the one the user chose: a volume key
+    /// or the power key bringing the light up. None where the page has
+    /// nothing to light.
+    pub(super) fn light_up(&mut self) -> Option<Spot> {
         self.keys = true;
         self.dirty = true;
         let scroll = self.resting();
         let shows = self.lit().is_some_and(|spot| self.shows(&spot, scroll));
         if !shows {
             self.top_mut().2 = Focus::Unset;
-            self.lit();
         }
-        Vec::new()
+        let lit = self.lit();
+        self.chosen = lit.map(|s| (s.stop, s.group));
+        lit
     }
 
     /// Move the light to the next control down the page, or up it. A
@@ -319,7 +330,7 @@ mod tests {
             app.tick(ms);
         }
         assert_eq!(app.top().1, 0.0, "the page went back up to unfold it");
-        press(&mut app, Key::Power, 5000);
+        hold_power(&mut app, 5000);
         assert_eq!(app.screen(), Screen::Search);
     }
 
@@ -336,7 +347,7 @@ mod tests {
         }
         let (_, y) = spot(&mut app, &f, &i, Action::Open(Screen::Reboot));
         assert!(y < SNUG as f32, "the page scrolled the lit row into view");
-        press(&mut app, Key::Power, 3000);
+        hold_power(&mut app, 3000);
         assert_eq!(app.screen(), Screen::Reboot);
     }
 
@@ -385,8 +396,11 @@ mod tests {
         app.frame(&f, &i);
         light_on(&mut app, &f, &i, Stop::Hit(Action::Open(Screen::Settings)));
         assert!(app.key(Key::Power, 0).is_empty());
+        app.tick(CHORD_MS);
         assert_eq!(app.screen(), Screen::Home, "nothing happens as the key goes down");
-        app.key_up(Key::Power, 0);
+        app.tick(POWER_HOLD_MS);
+        assert_eq!(app.screen(), Screen::Home, "nor once it is held long enough");
+        app.key_up(Key::Power, POWER_HOLD_MS + 1);
         assert_eq!(app.screen(), Screen::Settings, "the row opens its page as the key comes up");
         let first = lit(&mut app, &f, &i);
         assert!(first.is_some() && first != Some(Stop::Back), "the page's first control is lit, not the `<`: {first:?}");
@@ -394,11 +408,11 @@ mod tests {
         assert_eq!(app.screen(), Screen::Home);
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Settings))), "back on the page, the keys are where they left it");
         light_on(&mut app, &f, &i, Stop::Hit(Action::Open(Screen::Settings)));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(lit(&mut app, &f, &i), first);
         press(&mut app, Key::VolumeUp, 0);
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Back), "up from the page's first control comes to the `<`");
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.screen(), Screen::Home, "the `<` goes back");
     }
 
@@ -443,26 +457,39 @@ mod tests {
         let mut app = App::new(Screen::Reboot, W, H, PPD);
         app.frame(&f, &i);
         light_on(&mut app, &f, &i, Stop::Hit(Action::Confirm(Confirm::Reboot)));
-        assert!(press(&mut app, Key::Power, 0).is_empty());
-        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("请按住电源键"), "a short press says how");
         app.key(Key::Power, 1000);
         assert_eq!(app.deadline(1000), Some(1000 + CHORD_MS), "it waits for volume down first");
         app.tick(1000 + CHORD_MS);
         assert_eq!(app.deadline(1000 + CHORD_MS), Some(0), "then the knob moves while the key is held");
-        app.tick(1000 + SLIDE_MS / 2);
+        app.tick(1000 + POWER_HOLD_MS / 2);
         assert!((app.state.confirm - 0.5).abs() < 0.01, "half way after half the time: {}", app.state.confirm);
-        assert!(app.key_up(Key::Power, 1000 + SLIDE_MS / 2).is_empty(), "let go short of the end, nothing happens");
+        assert!(app.key_up(Key::Power, 1000 + POWER_HOLD_MS / 2).is_empty(), "let go short of the end, nothing happens");
         assert_eq!(app.state.confirm, 0.0, "and the knob goes back");
-        app.key(Key::Power, 3000);
-        app.tick(3000 + SLIDE_MS * 2);
-        assert_eq!(app.state.confirm, 1.0, "the knob stops at the end");
-        assert_eq!(app.key_up(Key::Power, 3000 + SLIDE_MS * 2), vec![Effect::Reboot(TARGETS[0])], "let go there, it confirms");
-        assert_eq!(app.state.confirm, 0.0);
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(app.state.lang.pick(texts::toast::POWER_HINT_SWIPE)), "a hold let go too soon says how");
+        assert!(app.display_on);
         app.key(Key::Power, 6000);
-        app.tick(6000 + SLIDE_MS);
-        app.touch(Touch::Down(W as f32 / 2.0, 200.0), &f, 6000 + SLIDE_MS);
+        app.tick(6000 + CHORD_MS);
+        app.tick(6000 + POWER_HOLD_MS);
+        assert_eq!(app.state.confirm, 1.0, "the knob stops at the end");
+        assert_eq!(app.key_up(Key::Power, 6000 + POWER_HOLD_MS + 1), vec![Effect::Reboot(TARGETS[0])], "let go there, it confirms");
+        assert_eq!(app.state.confirm, 0.0);
+        // Held on into the phone's own forced restart, it confirms nothing.
+        app.key(Key::Power, 12_000);
+        app.tick(12_000 + CHORD_MS);
+        app.tick(12_000 + POWER_RESET_MS);
+        assert!(app.key_up(Key::Power, 12_000 + POWER_RESET_MS).is_empty(), "held past the forced restart's start, nothing");
+        assert_eq!(app.state.confirm, 0.0);
+        app.key(Key::Power, 30_000);
+        app.tick(30_000 + CHORD_MS);
+        app.tick(30_000 + POWER_HOLD_MS / 2);
+        app.touch(Touch::Down(W as f32 / 2.0, 200.0), &f, 30_000 + POWER_HOLD_MS / 2);
         assert_eq!(app.state.confirm, 0.0, "a touch lets the knob go");
-        assert!(app.key_up(Key::Power, 6000 + SLIDE_MS).is_empty(), "and the key comes up to nothing");
+        assert!(app.key_up(Key::Power, 30_000 + POWER_HOLD_MS).is_empty(), "and the key comes up to nothing");
+        // A tap on the swipe chosen turns the panel off and locks it.
+        app.touch(Touch::Up, &f, 30_000 + POWER_HOLD_MS);
+        light_on(&mut app, &f, &i, Stop::Hit(Action::Confirm(Confirm::Reboot)));
+        assert_eq!(press(&mut app, Key::Power, 40_000), vec![Effect::Ticks]);
+        assert!(!app.display_on);
     }
 
     #[test]
@@ -472,7 +499,7 @@ mod tests {
         app.frame(&f, &i);
         light_on(&mut app, &f, &i, Stop::Hit(Action::Slider(Slider::Brightness)));
         assert_eq!(app.state.brightness, SLIDER_START, "it starts a step from its left end");
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("按音量键调节亮度，按电源键完成"));
         assert!(press(&mut app, Key::VolumeUp, 0).is_empty(), "the panel shows the brightness");
         assert!((app.state.brightness - (SLIDER_START + SLIDER_STEP)).abs() < 1e-5, "up turns it up");
@@ -481,7 +508,7 @@ mod tests {
         press(&mut app, Key::VolumeDown, 0);
         assert_eq!(app.state.brightness, MIN_BRIGHTNESS, "no lower than the slider's floor");
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Slider(Slider::Brightness))), "the light stays on the slider");
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         press(&mut app, Key::VolumeDown, 0);
         assert_eq!(app.state.brightness, MIN_BRIGHTNESS, "let go, the slider keeps its level");
         assert_ne!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Slider(Slider::Brightness))), "and the keys move the light again");
@@ -493,7 +520,7 @@ mod tests {
         let mut app = App::new(Screen::Settings, W, H, PPD);
         app.frame(&f, &i);
         light_on(&mut app, &f, &i, Stop::Hit(Action::Slider(Slider::Vibration)));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("按音量键调节振动强度，按电源键完成"));
         assert_eq!(press(&mut app, Key::VolumeDown, 0), vec![Effect::Haptic], "each step taps at the strength reached");
         assert_eq!(app.state.vibration, 0.0, "it starts a step from its left end, the lightest");
@@ -501,7 +528,7 @@ mod tests {
             press(&mut app, Key::VolumeUp, 0);
         }
         assert_eq!(app.state.vibration, 1.0, "up to its right end, the strongest");
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert!(press(&mut app, Key::VolumeDown, 0).is_empty(), "let go, the keys move the light");
         assert_eq!(app.state.vibration, 1.0);
     }
@@ -514,32 +541,32 @@ mod tests {
         app.frame(&f, &i);
         press(&mut app, Key::VolumeDown, 0);
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Dot(0)), "the grid's first dot is lit first");
-        assert!(press(&mut app, Key::Power, 0).is_empty());
+        assert!(hold_power(&mut app, 0).is_empty());
         assert_eq!(app.state.pattern, [0]);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("连接完成后，在最后一个点上再按一次电源键"));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert!(app.state.pattern.is_empty(), "ended at one dot, the pattern is wiped");
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("请至少连接 4 个点"));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         press(&mut app, Key::VolumeDown, 0);
         press(&mut app, Key::VolumeDown, 0);
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Dot(2)));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.state.pattern, [0, 1, 2], "the dot passed straight over is joined on the way");
         for _ in 0..6 {
             press(&mut app, Key::VolumeDown, 0);
         }
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Dot(8)));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.state.pattern, [0, 1, 2, 5, 8]);
         press(&mut app, Key::VolumeUp, 0);
         press(&mut app, Key::VolumeUp, 0);
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert_eq!(app.state.pattern, [0, 1, 2, 5, 8, 7, 6], "two along the row joins the one between first");
         press(&mut app, Key::VolumeDown, 0);
-        assert!(press(&mut app, Key::Power, 0).is_empty(), "a dot joined already is not joined again");
+        assert!(hold_power(&mut app, 0).is_empty(), "a dot joined already is not joined again");
         press(&mut app, Key::VolumeUp, 0);
-        assert_eq!(press(&mut app, Key::Power, 0), vec![Effect::Unlock { user: 0, code: "1236987".into() }], "the last one joined ends it");
+        assert_eq!(hold_power(&mut app, 0), vec![Effect::Unlock { user: 0, code: "1236987".into() }], "the last one joined ends it");
     }
 
     #[test]
@@ -550,15 +577,15 @@ mod tests {
         app.frame(&f, &i);
         for ch in ['2', '5', '8', '0'] {
             light_on(&mut app, &f, &i, Stop::Hit(Action::Type(Cap::Char(ch))));
-            press(&mut app, Key::Power, 0);
+            hold_power(&mut app, 0);
         }
         assert_eq!(app.state.code, "2580");
         light_on(&mut app, &f, &i, Stop::Hit(Action::Type(Cap::Enter)));
-        assert_eq!(press(&mut app, Key::Power, 0), vec![Effect::Unlock { user: 0, code: "2580".into() }]);
+        assert_eq!(hold_power(&mut app, 0), vec![Effect::Unlock { user: 0, code: "2580".into() }]);
     }
 
     #[test]
-    fn the_power_key_held_on_an_entry_opens_what_can_be_done_with_it() {
+    fn the_power_key_held_on_an_entry_opens_it_as_a_tap_does() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Advanced, W, H, PPD);
         tap(&mut app, &f, &i, Action::Open(Screen::Files));
@@ -566,18 +593,16 @@ mod tests {
         app.frame(&f, &i);
         press(&mut app, Key::VolumeDown, 0);
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::OpenEntry(0))));
+        // dev8.1: held, the key works the entry as a tap does; what can be
+        // done with an entry opens under a finger held on it.
         assert!(app.key(Key::Power, 1000).is_empty());
         assert_eq!(app.deadline(1000), Some(1000 + CHORD_MS), "it waits for volume down first");
         assert!(app.tick(1000 + CHORD_MS).is_empty());
-        assert_eq!(app.deadline(1000 + CHORD_MS), Some(1000 + LONG_PRESS_MS), "the press is timed from when it went down");
-        assert!(app.tick(1000 + LONG_PRESS_MS - 1).is_empty());
-        assert_eq!(app.tick(1000 + LONG_PRESS_MS), vec![Effect::Haptic], "held long enough, the folder's page opens");
-        assert_eq!(app.screen(), Screen::FileInfo);
-        assert_eq!(app.state.file.as_ref().map(|e| e.name.as_str()), Some("vendor"));
-        assert!(app.key_up(Key::Power, 1000 + LONG_PRESS_MS + 100).is_empty(), "and the key comes up to nothing");
-        app.key(Key::Back, 2000);
-        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::OpenEntry(0))));
-        assert_eq!(press(&mut app, Key::Power, 3000), vec![Effect::ReadDir("/vendor".into())], "a short press goes into the folder");
+        assert_eq!(app.deadline(1000 + CHORD_MS), Some(1000 + POWER_HOLD_MS), "the hold is timed from when it went down");
+        assert!(app.tick(1000 + POWER_HOLD_MS - 1).is_empty());
+        assert_eq!(app.tick(1000 + POWER_HOLD_MS), vec![Effect::Haptic], "held long enough, the motor ticks");
+        assert_eq!(app.screen(), Screen::Files);
+        assert_eq!(app.key_up(Key::Power, 1000 + POWER_HOLD_MS + 100), vec![Effect::ReadDir("/vendor".into())], "let go, it goes into the folder");
     }
 
     #[test]
@@ -596,13 +621,17 @@ mod tests {
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::About))), "the keys come back where they were");
         app.touch(Touch::Down(W as f32 / 2.0, 200.0), &f, 0);
         app.touch(Touch::Up, &f, 0);
-        press(&mut app, Key::Power, 0);
-        assert!(!app.display_on(), "with the light out, power turns the panel off");
-        press(&mut app, Key::VolumeDown, 1000);
+        assert!(hold_power(&mut app, 0).is_empty());
+        assert!(app.display_on() && app.light(0.0).is_none(), "with the light out, a hold works nothing and lights nothing");
+        assert_eq!(app.screen(), Screen::Home);
+        go_dark(&mut app, 5000);
+        press(&mut app, Key::VolumeDown, 6000);
         assert!(!app.display_on(), "a volume key leaves the panel dark");
-        press(&mut app, Key::Power, 1100);
+        press(&mut app, Key::Power, 6100);
         assert!(app.display_on(), "the power key lights it");
-        assert!(!app.keys, "and does only that");
+        assert_eq!(app.screen(), Screen::Home, "and does only that");
+        assert!(hold_power(&mut app, 6700).is_empty(), "nothing chosen since the panel went dark: a hold works nothing");
+        assert_eq!(app.screen(), Screen::Home);
     }
 
     #[test]

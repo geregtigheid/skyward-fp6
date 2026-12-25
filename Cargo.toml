@@ -24,7 +24,11 @@ members = [
     "crates/skyward-bootimg",
     "crates/skyward-systems",
     "crates/skyward-system-init",
+    "crates/skyward-check",
 ]
+# A copy of a dependency kept here with a fix of its own: built as the
+# dependency it stands in for, not as one of the workspace's own.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.5.1"
@@ -55,3 +59,11 @@ strip = true
 # The UI draws every pixel of every frame; it is built for speed.
 [profile.release.package.skyward-ui]
 opt-level = 3
+
+# tar 0.4.46 splits a pax extended header's body at its newlines, so a
+# value holding one, as a binary extended attribute may (an FP6 folder's
+# security.sehash), does not read: "malformed pax extension". Its copy in
+# third_party reads each record by its length, as POSIX frames it
+# (composefs/tar-rs PR #476). Drop this once a release of tar has it.
+[patch.crates-io]
+tar = { path = "third_party/tar" }

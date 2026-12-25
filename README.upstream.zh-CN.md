@@ -1,8 +1,14 @@
+> **Note of the Fairphone 6 port.** This is upstream Skyward's README at version 0.5.1 (commit `43ec6da`), kept
+> for reference: it describes Skyward in general and how upstream builds and installs it on Xiaomi and Redmi
+> phones. Those steps do **not** apply to the Fairphone (Gen. 6 / Gen. 6+). For this port, read [README.md](README.md),
+> [docs/BUILDING.md](docs/BUILDING.md) and [docs/INSTALLATION.md](docs/INSTALLATION.md). Only the language links
+> below were changed, to the renamed files.
+
 ![Skyward Recovery](assets/hero.jpg)
 
 # Skyward
 
-[English](README.md) | 简体中文
+[English](README.upstream.md) | 简体中文
 
 Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 

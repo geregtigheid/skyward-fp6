@@ -1,8 +1,8 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
-    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
+    Action, Answer, BackupAt, Clock, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, MirrorAsk, MirrorKind, Pick, Place, Region, Rows,
+    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, WarningKind, Wipe,
+    ADDABLE, ADVANCED_WIPES, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -78,6 +78,11 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Restore => restore(cx),
         Screen::RestoreBackup => restore_backup(cx),
         Screen::BackupJob => backup_job(cx),
+        Screen::RestoreUnfinished => restore_unfinished(cx),
+        Screen::StorageWarnings => storage_warnings(cx),
+        Screen::SetTime => set_time(cx),
+        Screen::AdvancedWipe => advanced_wipe(cx),
+        Screen::WipeModes => wipe_modes(cx),
         Screen::Advanced => advanced(cx),
         Screen::Files => files(cx),
         Screen::FileInfo => file_info(cx),
@@ -129,6 +134,8 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Slot => (confirm::SWITCH, true),
         Confirm::FactoryReset => (confirm::FACTORY_RESET, true),
         Confirm::DeleteEntry | Confirm::DeleteBackup => (confirm::DELETE, true),
+        Confirm::StartAnyway => (confirm::START_ANDROID, true),
+        Confirm::AdvancedWipe => (confirm::WIPE, true),
         Confirm::Install => (confirm::INSTALL, false),
         Confirm::InstallWipe => (confirm::INSTALL_AND_WIPE, true),
         Confirm::RunScript => (confirm::INSTALL, true),
@@ -220,6 +227,23 @@ pub fn home(cx: &Ctx) -> Frame {
     };
     let mut rows = Vec::new();
     let mut opens = Vec::new();
+    // What may be wrong with what a card or a USB drive holds comes first,
+    // and stays until it is put right or read (dev8.3).
+    let warned: Vec<String> = cx.state.storage_warnings.iter().map(|w| warning_title(l, w.kind, w.place)).collect();
+    for (w, title) in cx.state.storage_warnings.iter().zip(&warned) {
+        let color = if w.kind == WarningKind::ReadOnly { ORANGE } else { RED };
+        rows.push(Row::new(title).icon(color, Icon::Mount).subtitle(l.pick(texts::home::TAP_TO_SEE_WHY)).trail(Trail::Arrow));
+        opens.push(Some(Action::Open(Screen::StorageWarnings)));
+    }
+    if cx.state.clock == Clock::Unknown {
+        rows.push(Row::new(l.pick(texts::clock::HOME_UNKNOWN)).icon(ORANGE, Icon::Clock).subtitle(l.pick(texts::clock::HOME_UNKNOWN_NOTE)).trail(Trail::Arrow));
+        opens.push(Some(Action::Open(Screen::SetTime)));
+    }
+    if cx.state.unfinished.is_some() {
+        let note = l.pick(texts::home::RESTORE_UNFINISHED_NOTE);
+        rows.push(Row::new(l.pick(texts::home::RESTORE_UNFINISHED)).icon(RED, Icon::Restore).subtitle(note).trail(Trail::Arrow));
+        opens.push(Some(Action::Open(Screen::RestoreUnfinished)));
+    }
     if let Some((title, note)) = &low {
         rows.push(Row::new(title).icon(RED, Icon::Battery).subtitle(note).trail(Trail::None));
         opens.push(None);
@@ -287,7 +311,7 @@ pub fn home(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::REBOOT)).icon(ORANGE, Icon::Power).trail(Trail::Value(target)),
     ]);
     out.extend(hits(&system.rows, &[
-        Action::Open(Screen::Wipe),
+        Action::Open(Screen::WipeModes),
         Action::Open(Screen::Advanced),
         Action::Open(Screen::Settings),
         Action::Open(Screen::Reboot),
@@ -353,8 +377,12 @@ pub fn settings(cx: &Ctx) -> Frame {
     let general = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
+        Row::new(l.pick(texts::clock::TITLE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(&match s.clock {
+            Clock::Unknown => l.pick(texts::clock::UNKNOWN).to_string(),
+            _ => fmt::datetime(l, s.now, s.zone()),
+        })),
     ]);
-    out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
+    out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone), Action::Open(Screen::SetTime)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
     let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))]);
     out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
@@ -460,6 +488,31 @@ pub fn mount(cx: &Ctx) -> Frame {
             widgets::footnote(&mut c, t, f, y, &about)
         }
     };
+    // The card in the slot, and a USB drive plugged in: ejected from here
+    // before they are taken out.
+    let mut bottom = bottom;
+    for place in [Place::SdCard, Place::UsbDrive] {
+        let (shown, title, eject, note, ejected, unreadable, wanted) = match place {
+            Place::UsbDrive if s.usb_drive.is_some() => (&s.usb_drive, texts::place::USB_DRIVE, texts::mount::EJECT_USB, texts::mount::EJECT_USB_NOTE, texts::usb_drive::EJECTED, texts::usb_drive::UNREADABLE, texts::usb_drive::WANTED),
+            Place::SdCard if s.card_slot => (&s.sd_card, texts::place::SD_CARD, texts::mount::EJECT_CARD, texts::mount::EJECT_CARD_NOTE, texts::sd_card::EJECTED, texts::sd_card::UNREADABLE, texts::sd_card::WANTED),
+            _ => continue,
+        };
+        let y = widgets::section(&mut c, t, f, bottom, l.pick(title));
+        let (row, action) = match shown {
+            Some(UsbDrive::Shown) => (Row::new(l.pick(eject)).subtitle(l.pick(note)).trail(Trail::Arrow), Some(Action::Eject(place))),
+            Some(UsbDrive::Ejected) => (Row::new(l.pick(ejected)).trail(Trail::None), None),
+            Some(UsbDrive::Unreadable(_)) => (Row::new(l.pick(unreadable)).trail(Trail::None), None),
+            None => (Row::new(l.pick(wanted)).trail(Trail::None), None),
+        };
+        let list = widgets::list(&mut c, t, f, y, &[row]);
+        if let Some(action) = action {
+            out.push(Hit { rect: list.rows[0], action });
+        }
+        bottom = match &s.eject_failure {
+            Some((at, why)) if *at == place => widgets::footnote(&mut c, t, f, list.bottom, &fmt::not_ejected(l, place, why)),
+            _ => list.bottom,
+        };
+    }
 
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::MOUNT), top)
 }
@@ -814,15 +867,29 @@ pub fn install(cx: &Ctx) -> Frame {
     let usb = match &cx.state.usb_drive {
         Some(UsbDrive::Shown) => texts::install::CHOOSE_ON_USB_DRIVE,
         Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        Some(UsbDrive::Ejected) => texts::usb_drive::EJECTED,
         None => texts::usb_drive::WANTED,
+    };
+    let card = match &cx.state.sd_card {
+        Some(UsbDrive::Shown) => texts::install::CHOOSE_ON_SD_CARD,
+        Some(UsbDrive::Unreadable(_)) => texts::sd_card::UNREADABLE,
+        Some(UsbDrive::Ejected) => texts::sd_card::EJECTED,
+        None => texts::sd_card::WANTED,
     };
     rows.push(Row::new(install_title(l, Source::File(Place::Storage))).icon(BLUE, Icon::Phone).subtitle(l.pick(storage)));
     rows.push(Row::new(install_title(l, Source::File(Place::UsbDrive))).icon(PURPLE, Icon::UsbDrive).subtitle(l.pick(usb)));
+    let mut ways = vec![from_storage, Action::Open(Screen::Choose(Place::UsbDrive))];
+    // A phone with a card slot installs from the card as well.
+    if cx.state.card_slot {
+        // The memory card the mount page shows is the card's own glyph.
+        rows.push(Row::new(install_title(l, Source::File(Place::SdCard))).icon(ORANGE, Icon::Mount).subtitle(l.pick(card)));
+        ways.push(Action::Open(Screen::Choose(Place::SdCard)));
+    }
     let sideload = l.pick(texts::install::SIDELOAD);
     rows.push(Row::new(install_title(l, Source::Computer)).icon(GREEN, Icon::Usb).subtitle(sideload));
+    ways.push(Action::Sideload);
     let methods = widgets::list(&mut c, t, f, y, &rows);
-    let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
-    let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
+    let mut out = hits(&methods.rows[methods.rows.len() - ways.len()..], &ways);
     // A phone that can hold a second system installs one from here too.
     let what = l.pick(match cx.state.dual_boot {
         true => texts::install::WHAT_WITH_SECOND_SYSTEM,
@@ -851,6 +918,7 @@ fn install_title(l: Lang, source: Source) -> &'static str {
         Source::Computer => title::FROM_COMPUTER,
         Source::File(Place::Storage) => title::FROM_STORAGE,
         Source::File(Place::UsbDrive) => title::FROM_USB_DRIVE,
+        Source::File(Place::SdCard) => title::FROM_SD_CARD,
         Source::Opened { .. } => title::FROM_FILES,
         Source::Asked { security: false } => title::SYSTEM_UPDATE,
         Source::Asked { security: true } => title::SECURITY_UPDATE,
@@ -863,6 +931,7 @@ fn place_name(l: Lang, place: Place) -> &'static str {
     l.pick(match place {
         Place::Storage => texts::place::STORAGE,
         Place::UsbDrive => texts::place::USB_DRIVE,
+        Place::SdCard => texts::place::SD_CARD,
     })
 }
 
@@ -1041,8 +1110,9 @@ pub fn installing(cx: &Ctx) -> Frame {
             let note = l.pick(match s.source {
                 Source::Computer => texts::installing::CANCEL_ENDS_SIDELOAD,
                 Source::Rescue => texts::installing::CANCEL_LEAVES_RESCUE,
-                Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. } => texts::installing::CANCEL,
-                Source::File(Place::UsbDrive) | Source::Opened { drive: true } => texts::installing::CANCEL_KEEP_USB_DRIVE,
+                Source::File(Place::Storage) | Source::Opened { on: Place::Storage } | Source::Asked { .. } => texts::installing::CANCEL,
+                Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive } => texts::installing::CANCEL_KEEP_USB_DRIVE,
+                Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard } => texts::installing::CANCEL_KEEP_SD_CARD,
             });
             widgets::footnote(&mut c, t, f, y, note)
         }
@@ -1051,8 +1121,9 @@ pub fn installing(cx: &Ctx) -> Frame {
             let y = widgets::list(&mut c, t, f, top, &[standing(l.pick(texts::installing::READING_FILE), GREEN, Icon::Install, &detail)]).bottom;
             match s.source {
                 Source::Computer | Source::Rescue => widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::KEEP_CABLE)),
-                Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. } => y,
-                Source::File(Place::UsbDrive) | Source::Opened { drive: true } => widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::KEEP_USB_DRIVE)),
+                Source::File(Place::Storage) | Source::Opened { on: Place::Storage } | Source::Asked { .. } => y,
+                Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive } => widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::KEEP_USB_DRIVE)),
+                Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard } => widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::KEEP_SD_CARD)),
             }
         }
         Install::Choosing(choice) => {
@@ -1160,8 +1231,9 @@ pub fn installing(cx: &Ctx) -> Frame {
             let y = widgets::progress_card(&mut c, t, f, top, &texts::flash::flashing(l, partition), &detail, done);
             let keep = l.pick(match s.source {
                 Source::Computer | Source::Rescue => texts::flash::KEEP_CABLE,
-                Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. } => texts::flash::KEEP_POWER,
-                Source::File(Place::UsbDrive) | Source::Opened { drive: true } => texts::flash::KEEP_USB_DRIVE,
+                Source::File(Place::Storage) | Source::Opened { on: Place::Storage } | Source::Asked { .. } => texts::flash::KEEP_POWER,
+                Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive } => texts::flash::KEEP_USB_DRIVE,
+                Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard } => texts::flash::KEEP_SD_CARD,
             });
             widgets::footnote(&mut c, t, f, y, keep)
         }
@@ -1248,8 +1320,9 @@ fn asked_package(c: &mut Canvas, cx: &Ctx, y: f32) -> f32 {
 fn until_installed(l: Lang, source: Source) -> &'static str {
     l.pick(match source {
         Source::Computer | Source::Rescue => texts::installing::UNTIL_KEEP_CABLE,
-        Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. } => texts::installing::UNTIL_KEEP_POWER,
-        Source::File(Place::UsbDrive) | Source::Opened { drive: true } => texts::installing::UNTIL_KEEP_USB_DRIVE,
+        Source::File(Place::Storage) | Source::Opened { on: Place::Storage } | Source::Asked { .. } => texts::installing::UNTIL_KEEP_POWER,
+        Source::File(Place::UsbDrive) | Source::Opened { on: Place::UsbDrive } => texts::installing::UNTIL_KEEP_USB_DRIVE,
+        Source::File(Place::SdCard) | Source::Opened { on: Place::SdCard } => texts::installing::UNTIL_KEEP_SD_CARD,
     })
 }
 
@@ -1419,6 +1492,8 @@ fn wipe_row(w: Wipe, s: &State) -> (&'static str, String) {
         },
         Wipe::Updates => (part::UPDATES, l.pick(what::UPDATES).into()),
         Wipe::Cache => (texts::wipe::EVERYTHING, l.pick(what::CACHE).into()),
+        Wipe::MediaAdvanced => (texts::wipe::advanced::MEDIA, l.pick(texts::wipe::advanced::MEDIA_NOTE).into()),
+        Wipe::DataPreserveKeys => (texts::wipe::advanced::DATA, l.pick(texts::wipe::advanced::DATA_NOTE).into()),
     };
     (l.pick(title), what)
 }
@@ -1454,7 +1529,54 @@ pub fn wipe(cx: &Ctx) -> Frame {
     let (label, danger) = confirm_label(Confirm::Wipe, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Wipe) });
-    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::WIPE), top)
+    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::wipe::modes::CLASSIC), top)
+}
+
+/// Wipe: the Classic way, as Skyward always offered it, or the Advanced;
+/// each opens with nothing ticked.
+pub fn wipe_modes(cx: &Ctx) -> Frame {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    use texts::wipe::modes as said;
+    let mut c = page(cx);
+    let top = t.m.content_top;
+    let list = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(said::CLASSIC)).subtitle(l.pick(said::CLASSIC_NOTE)).icon(RED, Icon::Wipe).trail(Trail::Arrow),
+        Row::new(l.pick(texts::wipe::advanced::TITLE)).subtitle(l.pick(texts::wipe::advanced::ENTRY_NOTE)).icon(RED, Icon::Wipe).trail(Trail::Arrow),
+    ]);
+    let out = hits(&list.rows, &[Action::WipeMode(false), Action::WipeMode(true)]);
+    Frame::new(t, c, out, l.pick(texts::page::WIPE), top)
+}
+
+/// The Advanced wipe: the apps' data, the users' own files in internal
+/// storage, or the data partition but its keys, each saying what it takes
+/// and what it keeps; erasing the data partition so warns before Android
+/// is started; then a swipe.
+pub fn advanced_wipe(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    use texts::wipe::advanced as said;
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let rows: Vec<(String, String)> = ADVANCED_WIPES
+        .iter()
+        .map(|&w| match w {
+            Wipe::AppData => (l.pick(texts::wipe::part::APP_DATA).to_string(), l.pick(said::APP_DATA_NOTE).to_string()),
+            other => {
+                let (name, sub) = wipe_row(other, s);
+                (name.to_string(), sub)
+            }
+        })
+        .collect();
+    let list = widgets::list(&mut c, t, f, top, &rows.iter().enumerate().map(|(k, (name, sub))| Row::new(name).subtitle(sub).trail(Trail::Check(s.advanced_wipe[k]))).collect::<Vec<_>>());
+    out.extend(hits(&list.rows, &(0..ADVANCED_WIPES.len()).map(Action::AdvancedWipePart).collect::<Vec<_>>()));
+    let mut y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(said::KEPT));
+    if s.advanced_wipe[2] {
+        y = widgets::list(&mut c, t, f, y + t.m.card_gap, &[standing(l.pick(said::DATA_WARNING_TITLE), RED, Icon::Wipe, l.pick(said::DATA_WARNING))]).bottom;
+    }
+    let (label, danger) = confirm_label(Confirm::AdvancedWipe, cx.state);
+    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(Confirm::AdvancedWipe) });
+    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(said::TITLE), top)
 }
 
 /// A page laid out above the on-screen keyboard: where the keyboard's top
@@ -1536,20 +1658,36 @@ pub fn backup(cx: &Ctx) -> Frame {
     let usb = l.pick(match &s.usb_drive {
         Some(UsbDrive::Shown) => texts::backup::CONNECTED,
         Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        Some(UsbDrive::Ejected) => texts::usb_drive::EJECTED,
         None => texts::usb_drive::WANTED,
     });
-    let places = widgets::list(&mut c, t, f, y, &[
+    let card = l.pick(match &s.sd_card {
+        Some(UsbDrive::Shown) => texts::backup::INSERTED,
+        Some(UsbDrive::Unreadable(_)) => texts::sd_card::UNREADABLE,
+        Some(UsbDrive::Ejected) => texts::sd_card::EJECTED,
+        None => texts::sd_card::WANTED,
+    });
+    let mut rows = vec![
         Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage)),
         Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive)),
-    ]);
-    out.extend(hits(&places.rows, &[Action::BackupTo(Place::Storage), Action::BackupTo(Place::UsbDrive)]));
+    ];
+    let mut to = vec![Action::BackupTo(Place::Storage), Action::BackupTo(Place::UsbDrive)];
+    if s.card_slot {
+        rows.push(Row::new(place_name(l, Place::SdCard)).subtitle(card).trail(Trail::Check(s.backup_to == Place::SdCard)));
+        to.push(Action::BackupTo(Place::SdCard));
+    }
+    let places = widgets::list(&mut c, t, f, y, &rows);
+    out.extend(hits(&places.rows, &to));
     let y = widgets::section(&mut c, t, f, places.bottom, l.pick(texts::common::OPTIONS));
     let options = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::backup::COMPRESS)).subtitle(l.pick(texts::backup::COMPRESS_NOTE)).trail(Trail::Switch(s.compress)),
         Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE)).trail(Trail::Switch(s.verify)),
     ]);
     out.extend(hits(&options.rows, &[Action::Toggle(Switch::Compress), Action::Toggle(Switch::Verify)]));
-    let y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
+    let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
+    if s.backup[EFS_PART] && !s.never_restored.is_empty() {
+        y = widgets::footnote(&mut c, t, f, y, &texts::restore::never_restored(l, s.never_restored.join(l.pick(texts::list::SEPARATOR))));
+    }
     let (label, danger) = confirm_label(Confirm::Backup, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
@@ -1563,7 +1701,13 @@ pub fn restore(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::restore::BACKUPS));
+    // Classic or Advanced, then the backups either goes through.
+    let modes = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(texts::restore::MODE_CLASSIC)).trail(Trail::Check(!s.advanced_restore)),
+        Row::new(l.pick(texts::restore::MODE_ADVANCED)).subtitle(l.pick(texts::restore::MODE_ADVANCED_NOTE)).trail(Trail::Check(s.advanced_restore)),
+    ]);
+    out.extend(hits(&modes.rows, &[Action::RestoreMode(false), Action::RestoreMode(true)]));
+    let y = widgets::section(&mut c, t, f, modes.bottom, l.pick(texts::restore::BACKUPS));
     let bottom = if s.backups.is_empty() {
         widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::restore::NONE)).trail(Trail::None)]).bottom
     } else {
@@ -1571,6 +1715,10 @@ pub fn restore(cx: &Ctx) -> Frame {
             .backups
             .iter()
             .map(|b| match &b.held {
+                Ok(h) if h.check_failed.is_some() => (
+                    fmt::datetime(l, h.made, s.zone()),
+                    format!("{} · {} · {}", l.pick(texts::restore::NOT_CHECKED_MARK), fmt::bytes(h.size), place_name(l, b.place)),
+                ),
                 Ok(h) => (fmt::datetime(l, h.made, s.zone()), format!("{} · {} · {}", fmt::parts(l, &h.parts), fmt::bytes(h.size), place_name(l, b.place))),
                 Err(_) => (b.name.clone(), format!("{} · {}", l.pick(texts::common::UNREADABLE), place_name(l, b.place))),
             })
@@ -1580,7 +1728,7 @@ pub fn restore(cx: &Ctx) -> Frame {
         out.extend(list.rows.iter().enumerate().map(|(k, &rect)| Hit { rect, action: Action::OpenBackup(k) }));
         list.bottom
     };
-    let bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(texts::restore::NOTE));
+    let bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(if s.card_slot { texts::restore::NOTE_WITH_CARD } else { texts::restore::NOTE }));
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::RESTORE), top)
 }
 
@@ -1612,21 +1760,67 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             if let Some(slot) = held.slot {
                 facts.push((l.pick(texts::slot::TITLE), slot.letter().to_string()));
             }
-            let y = widgets::info_card(&mut c, t, f, top, &facts);
+            let mut y = widgets::info_card(&mut c, t, f, top, &facts);
+            for note in &held.notes {
+                y = widgets::footnote(&mut c, t, f, y, &texts::restore::backup_note(l, note));
+            }
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
+            } else if let Some(why) = &held.check_failed {
+                // Not restored until a check of it again passes.
+                let failed = texts::restore::failed_check(l, why);
+                let y = widgets::list(&mut c, t, f, y + t.m.card_gap, &[standing(l.pick(texts::backup::job::CHECK_FAILED_TITLE), RED, Icon::Backup, &failed)]).bottom;
+                let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::CHECK_AGAIN_HINT));
+                let check = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::restore::CHECK)).icon(BLUE, Icon::Shield).trail(Trail::Arrow)]);
+                out.extend(hits(&check.rows, &[Action::CheckBackup]));
+                check.bottom
             } else {
                 let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
+                // Both ways offer every part the backup holds.
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| held.parts[k]).collect();
-                let rows: Vec<Row> = kept.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).trail(Trail::Check(chosen[k]))).collect();
-                let list = widgets::list(&mut c, t, f, y, &rows);
-                out.extend(list.rows.iter().zip(&kept).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
-                let mut y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::restore::OVERWRITES));
+                // Advanced names the files' parts by what they hold.
+                let name = |k: usize| match (s.advanced_restore, k) {
+                    (true, DATA_PART) => l.pick(texts::restore::DATA_LABEL),
+                    (true, MEDIA_PART) => l.pick(texts::restore::MEDIA_LABEL),
+                    _ => l.pick(BACKUP_PARTS[k]),
+                };
+                // How internal storage is restored, the Advanced way, goes
+                // right under its own row, under a title of its own: the
+                // parts up to it, then how, then the parts after it.
+                let media_mode = s.advanced_restore && chosen[MEDIA_PART];
+                let split = match media_mode {
+                    true => kept.iter().position(|&k| k == MEDIA_PART).map_or(kept.len(), |p| p + 1),
+                    false => kept.len(),
+                };
+                let mut y = y;
+                for (n, part) in [&kept[..split], &kept[split..]].into_iter().enumerate() {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let rows: Vec<Row> = part.iter().map(|&k| Row::new(name(k)).trail(Trail::Check(chosen[k]))).collect();
+                    let list = widgets::list(&mut c, t, f, if n == 0 { y } else { y + t.m.card_gap }, &rows);
+                    out.extend(list.rows.iter().zip(part).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
+                    y = list.bottom;
+                    if n == 0 && media_mode {
+                        let below = widgets::section(&mut c, t, f, y, l.pick(texts::restore::MEDIA_MODE));
+                        let how = widgets::list(&mut c, t, f, below, &[
+                            Row::new(l.pick(texts::restore::MERGE)).strong().subtitle(l.pick(texts::restore::MERGE_NOTE)).trail(Trail::Check(!s.media_mirror)),
+                            Row::new(l.pick(texts::restore::MIRROR)).strong().subtitle(l.pick(texts::restore::MIRROR_NOTE)).trail(Trail::Check(s.media_mirror)),
+                        ]);
+                        out.extend(hits(&how.rows, &[Action::MediaMirror(false), Action::MediaMirror(true)]));
+                        y = widgets::footnote(&mut c, t, f, how.bottom, l.pick(texts::restore::MEDIA_MODE_NOTE));
+                    }
+                }
+                let mut y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::OVERWRITES));
                 if chosen[DATA_PART] {
-                    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::DATA_NOTE));
+                    y = widgets::footnote(&mut c, t, f, y, l.pick(if s.advanced_restore { texts::restore::DATA_NOTE_ADVANCED } else { texts::restore::DATA_NOTE }));
                 }
                 if chosen[MEDIA_PART] {
-                    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::MEDIA_NOTE));
+                    y = widgets::footnote(&mut c, t, f, y, l.pick(if s.advanced_restore { texts::restore::MEDIA_NOTE_ADVANCED } else { texts::restore::MEDIA_NOTE }));
+                }
+                // EFS is restored but for what is never restored.
+                if chosen[EFS_PART] && !s.never_restored.is_empty() {
+                    y = widgets::footnote(&mut c, t, f, y, &texts::restore::never_restored(l, s.never_restored.join(l.pick(texts::list::SEPARATOR))));
                 }
                 // The boot partitions' vbmeta checks the system's: one of
                 // another version without the other may not start.
@@ -1639,7 +1833,9 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 let (label, danger) = confirm_label(Confirm::Restore, cx.state);
                 let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
                 out.push(Hit { rect: track, action: Action::Confirm(Confirm::Restore) });
-                track.y + track.h
+                let check = widgets::list(&mut c, t, f, track.y + track.h + t.m.dp(28.0), &[Row::new(l.pick(texts::restore::CHECK)).icon(BLUE, Icon::Shield).trail(Trail::Arrow)]);
+                out.extend(hits(&check.rows, &[Action::CheckBackup]));
+                check.bottom
             }
         }
     };
@@ -1673,8 +1869,9 @@ fn job_progress(job: &BackupJob, a: &BackupAt) -> (f32, u64) {
     let total: u64 = job.plan.iter().map(|(_, n)| n).sum();
     let before: u64 = job.plan[..a.item].iter().map(|(_, n)| n).sum();
     let passed = before as f64 + f64::from(part_share(a)) * job.plan[a.item].1 as f64;
-    let second = job.checks && a.checking != job.restore;
-    let passes = if job.checks { 2.0 } else { 1.0 };
+    // A backup checked again has one pass, the check.
+    let second = job.checks && a.checking != job.restore && job.again.is_none();
+    let passes = if job.checks && job.again.is_none() { 2.0 } else { 1.0 };
     let over = (if second { total as f64 } else { 0.0 } + passed) / (passes * total.max(1) as f64);
     (over as f32, passed as u64)
 }
@@ -1752,8 +1949,9 @@ fn part_state(l: Lang, job: &BackupJob, k: usize) -> String {
     let wrote = Pass::writing(job.restore).done();
     let ended = job.outcome.is_some();
     let a = match (&job.outcome, job.at) {
-        (Some(BackupEnd::Saved(_)), _) => return l.pick(if job.checks { said::VERIFIED } else { wrote }).to_string(),
+        (Some(BackupEnd::Saved { failed_check: None, .. }), _) => return l.pick(if job.checks { said::VERIFIED } else { wrote }).to_string(),
         (Some(BackupEnd::Restored { .. }), _) => return l.pick(wrote).to_string(),
+        (Some(BackupEnd::Checked(Ok(()))), _) => return l.pick(said::VERIFIED).to_string(),
         (_, None) => return l.pick(if ended { said::NOT_STARTED } else { texts::common::WAITING }).to_string(),
         (_, Some(a)) => a,
     };
@@ -1776,9 +1974,25 @@ fn part_state(l: Lang, job: &BackupJob, k: usize) -> String {
     l.pick(state).to_string()
 }
 
+/// What the question of mirroring says under the entries it lists: how
+/// many more there are and how to fetch the whole list, where it lists
+/// fewer than go; that the list could not be saved, where it could not.
+pub(crate) fn mirror_note(l: Lang, ask: &MirrorAsk) -> Option<String> {
+    use texts::restore as said;
+    let more = ask.entries.saturating_sub(ask.first.len() as u64);
+    match (&ask.list, &ask.earlier) {
+        (Ok(path), _) if more > 0 => Some(said::mirror_more(l, more.to_string(), path)),
+        (Ok(_), _) => None,
+        (Err(why), None) => Some(said::mirror_list_failed(l, why)),
+        (Err(why), Some(earlier)) => Some(format!("{} {}", said::mirror_list_failed(l, why), said::mirror_list_stale(l, earlier))),
+    }
+}
+
 /// Backing up or restoring: how far it has come over all, each part and
-/// where it stands, and a way to stop while stopping breaks nothing. Once
-/// it has ended, how, and where to go.
+/// where it stands, and a way to stop while stopping breaks nothing. A
+/// restore says which of its two steps it is on: checking the backup, with
+/// nothing written, or writing. Once it has ended, how, and where to go: a
+/// backup that did not pass its check is kept, and can be deleted here.
 pub fn backup_job(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let job = s.backup_job.as_ref().expect("the backup page shows work");
@@ -1788,6 +2002,62 @@ pub fn backup_job(cx: &Ctx) -> Frame {
     use texts::backup::job as said;
     let icon = if job.restore { Icon::Restore } else { Icon::Backup };
     let writing = job.at.is_some_and(|a| !a.checking);
+    // Mirroring takes away what the backup does not hold: told before
+    // anything is written, it waits for the user.
+    if let (None, Some(ask)) = (&job.outcome, &job.mirror) {
+        use texts::restore as said;
+        let told = said::mirror_ask(l, ask.entries.to_string(), fmt::bytes(ask.bytes));
+        let y = widgets::list(&mut c, t, f, top, &[standing(l.pick(said::MIRROR_ASK_TITLE), ORANGE, icon, &told)]).bottom;
+        let rows = [Row::new(l.pick(said::MIRROR_GO)).tint(t.pal.danger).trail(Trail::None), Row::new(l.pick(said::MIRROR_STOP)).trail(Trail::None)];
+        let answers = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
+        out.extend(hits(&answers.rows, &[Action::MirrorGo(true), Action::MirrorGo(false)]));
+        // Under the answers, what goes: the first entries, as many more as
+        // there are and where the whole list is, or why it is not (dev8.1).
+        let mut bottom = answers.bottom;
+        if !ask.first.is_empty() {
+            let y = widgets::section(&mut c, t, f, bottom, l.pick(said::MIRROR_LIST));
+            // Each by its name, with its whole path under it, wrapped after
+            // its slashes however long, and its size or what it is.
+            let subs: Vec<String> = ask
+                .first
+                .iter()
+                .map(|e| {
+                    let what = match e.kind {
+                        MirrorKind::File => fmt::bytes(e.bytes),
+                        MirrorKind::Folder => l.pick(said::MIRROR_FOLDER).to_string(),
+                        MirrorKind::Link => l.pick(said::MIRROR_LINK).to_string(),
+                        MirrorKind::Other => l.pick(said::MIRROR_OTHER).to_string(),
+                    };
+                    format!("{} · {what}", e.path)
+                })
+                .collect();
+            let rows: Vec<Row> = ask.first.iter().zip(&subs).map(|(e, sub)| Row::new(e.path.rsplit('/').next().unwrap_or(&e.path)).subtitle(sub).trail(Trail::None)).collect();
+            bottom = widgets::list(&mut c, t, f, y, &rows).bottom;
+        }
+        if let Some(note) = mirror_note(l, ask) {
+            bottom = widgets::footnote(&mut c, t, f, bottom, &note);
+        }
+        return Frame { back: false, ..Frame::new(t, fit(c, t, bottom), out, l.pick(said::MIRROR_ASK_TITLE), top) };
+    }
+    // An entry the restore could not put back: it waits for the user.
+    if let (None, Some(q)) = (&job.outcome, &job.question) {
+        let title = l.pick(if q.folder { said::QUESTION_FOLDER_TITLE } else { said::QUESTION_TITLE });
+        let mut y = widgets::list(&mut c, t, f, top, &[standing(title, RED, icon, &q.path)]).bottom;
+        y = widgets::footnote(&mut c, t, f, y, &said::question_why(l, &q.why));
+        if q.changed {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(said::QUESTION_CHANGED));
+        }
+        y = widgets::footnote(&mut c, t, f, y, l.pick(said::QUESTION_NOTE));
+        let similar = said::skip_similar(l, &q.similar);
+        let rows = [
+            Row::new(l.pick(said::SKIP)).trail(Trail::None),
+            Row::new(&similar).trail(Trail::None),
+            Row::new(l.pick(said::ABORT)).tint(t.pal.danger).trail(Trail::None),
+        ];
+        let answers = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
+        out.extend(hits(&answers.rows, &[Action::Answer(Answer::Skip), Action::Answer(Answer::SkipSimilar), Action::Answer(Answer::Abort)]));
+        return Frame { back: false, ..Frame::new(t, fit(c, t, answers.bottom), out, l.pick(said::QUESTION_TITLE), top) };
+    }
     let mut y = match &job.outcome {
         None => {
             let (title, detail, done) = match job.at {
@@ -1795,9 +2065,16 @@ pub fn backup_job(cx: &Ctx) -> Frame {
                     let (over, passed) = job_progress(job, &a);
                     let total = fmt::bytes(job.plan.iter().map(|(_, n)| n).sum());
                     let pass = Pass::at(job, &a);
-                    (pass.doing_part(l, &job.plan[a.item].0), pass.done_of(l, &fmt::bytes(passed), &total), over)
+                    let name = &job.plan[a.item].0;
+                    let title = match (job.restore, a.checking) {
+                        (true, true) => said::step_check(l, name),
+                        (true, false) => said::step_write(l, name),
+                        (false, _) => pass.doing_part(l, name),
+                    };
+                    (title, pass.done_of(l, &fmt::bytes(passed), &total), over)
                 }
                 None if job.restore => (l.pick(said::READING).to_string(), l.pick(said::CHECKING).to_string(), 0.0),
+                None if job.again.is_some() => (l.pick(said::CHECKING_AGAIN).to_string(), l.pick(said::READING).to_string(), 0.0),
                 None => (l.pick(texts::installing::GETTING_READY).to_string(), l.pick(said::SIZING).to_string(), 0.0),
             };
             widgets::progress_card(&mut c, t, f, top, &title, &detail, Some(done))
@@ -1806,14 +2083,23 @@ pub fn backup_job(cx: &Ctx) -> Frame {
             let gone = l.pick(if job.restore { texts::installed::NOTHING_WRITTEN } else { said::NOTHING_SAVED });
             let failed = l.pick(if job.restore { said::RESTORE_FAILED } else { said::BACKUP_FAILED });
             let (title, color, detail) = match end {
-                BackupEnd::Saved(name) => {
+                BackupEnd::Saved { failed_check: Some(_), .. } => (l.pick(said::CHECK_FAILED_TITLE), RED, l.pick(said::CHECK_FAILED).to_string()),
+                BackupEnd::Saved { name, notes, .. } => {
                     let saved = match job.place {
                         Place::Storage => said::saved_to_storage(l, name),
                         Place::UsbDrive => said::saved_to_usb_drive(l, name),
+                        Place::SdCard => said::saved_to_sd_card(l, name),
                     };
-                    (l.pick(said::BACKUP_COMPLETE), GREEN, saved)
+                    match notes.is_empty() {
+                        true => (l.pick(said::BACKUP_COMPLETE), GREEN, saved),
+                        false => (l.pick(said::WARNING_TITLE), ORANGE, saved),
+                    }
                 }
-                BackupEnd::Restored { .. } => (l.pick(said::RESTORE_COMPLETE), GREEN, l.pick(said::USES_RESTORED).to_string()),
+                BackupEnd::Restored { left: left @ 1.., .. } => (l.pick(said::PARTIAL_TITLE), RED, said::partial(l, left.to_string())),
+                BackupEnd::Restored { verity_lost: 0, .. } => (l.pick(said::RESTORE_COMPLETE), GREEN, l.pick(said::USES_RESTORED).to_string()),
+                BackupEnd::Restored { verity_lost, .. } => (l.pick(said::RESTORED_WARNING_TITLE), ORANGE, said::verity_lost(l, verity_lost.to_string())),
+                BackupEnd::Checked(Ok(())) => (l.pick(said::CHECKED_TITLE), GREEN, l.pick(said::CHECKED).to_string()),
+                BackupEnd::Checked(Err(why)) => (l.pick(said::CHECK_FAILED_TITLE), RED, said::check_again_failed(l, why)),
                 BackupEnd::Stopped => (l.pick(texts::common::STOPPED), SLATE, gone.to_string()),
                 BackupEnd::Refused(r) => {
                     let title = l.pick(if job.restore { said::CANT_RESTORE } else { said::CANT_BACK_UP });
@@ -1828,10 +2114,13 @@ pub fn backup_job(cx: &Ctx) -> Frame {
     match &job.outcome {
         None => {
             let note = match (job.restore, job.at, job.place) {
+                (false, _, _) if job.again.is_some() => said::NOTHING_UNTIL_VERIFIED,
                 (false, _, Place::Storage) => said::BACKUP_KEEP_POWER,
                 (false, _, Place::UsbDrive) => said::BACKUP_KEEP_USB_DRIVE,
+                (false, _, Place::SdCard) => said::BACKUP_KEEP_SD_CARD,
                 (true, Some(a), Place::Storage) if !a.checking => said::RESTORE_KEEP_POWER,
                 (true, Some(a), Place::UsbDrive) if !a.checking => said::RESTORE_KEEP_USB_DRIVE,
+                (true, Some(a), Place::SdCard) if !a.checking => said::RESTORE_KEEP_SD_CARD,
                 (true, _, _) => said::NOTHING_UNTIL_VERIFIED,
             };
             y = widgets::footnote(&mut c, t, f, y, l.pick(note));
@@ -1847,23 +2136,85 @@ pub fn backup_job(cx: &Ctx) -> Frame {
         }
         Some(end) => {
             match end {
-                BackupEnd::Restored { unmade } if !unmade.is_empty() => {
+                BackupEnd::Restored { unmade, .. } if !unmade.is_empty() => {
                     let note = said::users_gone(l, unmade.join(l.pick(texts::list::SEPARATOR)));
                     y = widgets::footnote(&mut c, t, f, y, &note);
                 }
-                BackupEnd::Failed(why) => y = widgets::footnote(&mut c, t, f, y, why),
                 _ => {}
             }
+            // How internal storage was restored, said as it was: a restore
+            // again that merged does not say the mirror before it ended.
+            match end {
+                BackupEnd::Restored { media: Some((false, _)), .. } => y = widgets::footnote(&mut c, t, f, y, l.pick(said::MEDIA_MERGED)),
+                BackupEnd::Restored { media: Some((true, taken)), .. } => y = widgets::footnote(&mut c, t, f, y, &said::media_mirrored(l, taken.to_string())),
+                _ => {}
+            }
+            match end {
+                BackupEnd::Failed(why) => y = widgets::footnote(&mut c, t, f, y, why),
+                BackupEnd::Saved { failed_check: Some(why), .. } => {
+                    y = widgets::footnote(&mut c, t, f, y, why);
+                    y = widgets::footnote(&mut c, t, f, y, l.pick(said::CHECK_FAILED_NOTE));
+                }
+                _ => {}
+            }
+            match end {
+                BackupEnd::Saved { notes, .. } => {
+                    for note in notes {
+                        y = widgets::footnote(&mut c, t, f, y, &texts::restore::backup_note(l, note));
+                    }
+                }
+                BackupEnd::Restored { verity_lost, verity_some, .. } if *verity_lost > 0 => {
+                    let first = verity_some.first().map(String::as_str).unwrap_or_default();
+                    y = widgets::footnote(&mut c, t, f, y, &said::verity_note(l, first));
+                }
+                _ => {}
+            }
+            if let BackupEnd::Restored { left: left @ 1.., left_some, .. } = end {
+                for one in left_some {
+                    y = widgets::footnote(&mut c, t, f, y, one);
+                }
+                if *left > left_some.len() {
+                    y = widgets::footnote(&mut c, t, f, y, &said::partial_more(l, (left - left_some.len()).to_string()));
+                }
+            }
             let (rows, acts): (Vec<Row>, Vec<Action>) = match end {
+                // Restored in part, the phone is kept here: restoring again,
+                // or what the page of a restore not ended offers.
+                // Restoring again goes as this one did; the page of a restore
+                // not ended offers merging instead.
+                BackupEnd::Restored { left: 1.., media, .. } => {
+                    let mirror = matches!(media, Some((true, _)));
+                    let again = if mirror { texts::restore::unfinished::RETRY_MIRROR } else { texts::restore::unfinished::RETRY };
+                    (
+                        vec![
+                            Row::new(l.pick(again)).icon(PURPLE, Icon::Restore).trail(Trail::Arrow),
+                            Row::new(l.pick(texts::restore::unfinished::TITLE)).icon(RED, Icon::Restore).trail(Trail::Arrow),
+                        ],
+                        vec![Action::RetryRestore(mirror), Action::Open(Screen::RestoreUnfinished)],
+                    )
+                }
                 BackupEnd::Restored { .. } => (
                     vec![Row::new(l.pick(texts::installed::REBOOT_TO_SYSTEM)).icon(ORANGE, Icon::Power), Row::new(l.pick(texts::common::DONE)).trail(Trail::None)],
                     vec![Action::RebootTo(Target::System), Action::Back],
+                ),
+                // One that did not pass its check, or was made with a
+                // warning, is kept unless the user deletes it.
+                BackupEnd::Saved { failed_check, notes, .. } if failed_check.is_some() || !notes.is_empty() => (
+                    vec![Row::new(l.pick(said::DELETE_THIS)).tint(t.pal.danger).trail(Trail::None), Row::new(l.pick(said::KEEP_IT)).trail(Trail::None)],
+                    vec![Action::AskDelete, Action::Back],
                 ),
                 _ => (vec![Row::new(l.pick(texts::common::DONE)).trail(Trail::None)], vec![Action::Back]),
             };
             let next = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
             out.extend(hits(&next.rows, &acts));
             y = next.bottom;
+            if s.asking_delete && matches!(end, BackupEnd::Saved { failed_check, notes, .. } if failed_check.is_some() || !notes.is_empty()) {
+                let ask = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::ASK_DELETE));
+                let (label, danger) = confirm_label(Confirm::DeleteBackup, cx.state);
+                let track = widgets::confirm(&mut c, t, f, ask + t.m.dp(24.0), label, danger, s.confirm);
+                out.push(Hit { rect: track, action: Action::Confirm(Confirm::DeleteBackup) });
+                y = track.y + track.h;
+            }
         }
     }
     // The parts come after what can be done, which a long list would push
@@ -1876,13 +2227,144 @@ pub fn backup_job(cx: &Ctx) -> Frame {
         y = widgets::list(&mut c, t, f, y0, &rows).bottom;
     }
     let title = l.pick(match (&job.outcome, job.restore) {
+        (None, false) if job.again.is_some() => said::CHECKING_AGAIN,
         (None, restore) => Pass::writing(restore).doing(),
-        (Some(BackupEnd::Saved(_)), _) => said::BACKUP_COMPLETE,
-        (Some(BackupEnd::Restored { .. }), _) => said::RESTORE_COMPLETE,
+        (Some(BackupEnd::Saved { failed_check: Some(_), .. }), _) => said::CHECK_FAILED_TITLE,
+        (Some(BackupEnd::Saved { notes, .. }), _) if !notes.is_empty() => said::WARNING_TITLE,
+        (Some(BackupEnd::Saved { .. }), _) => said::BACKUP_COMPLETE,
+        (Some(BackupEnd::Restored { left: 1.., .. }), _) => said::PARTIAL_TITLE,
+        (Some(BackupEnd::Restored { verity_lost: 0, .. }), _) => said::RESTORE_COMPLETE,
+        (Some(BackupEnd::Restored { .. }), _) => said::RESTORED_WARNING_TITLE,
+        (Some(BackupEnd::Checked(Ok(()))), _) => said::CHECKED_TITLE,
+        (Some(BackupEnd::Checked(Err(_))), _) => said::CHECK_FAILED_TITLE,
         (Some(_), false) => said::BACKUP_INCOMPLETE,
         (Some(_), true) => said::RESTORE_INCOMPLETE,
     });
     Frame { back: job.outcome.is_some(), ..Frame::new(t, fit(c, t, y), out, title, top) }
+}
+
+/// A restore that did not end, which keeps the phone in the recovery: that
+/// the recovery opened for it, which parts of which backup, and why it
+/// stopped where that is known; then restoring them again, its log,
+/// leaving the page with the phone still kept here, or starting the
+/// system all the same, with a swipe.
+pub fn restore_unfinished(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    use texts::restore::unfinished as said;
+    let title = l.pick(said::TITLE);
+    let Some(u) = &s.unfinished else {
+        let y = widgets::paragraph(&mut c, t, f, top, l.pick(said::NONE));
+        return Frame::new(t, fit(c, t, y), out, title, top);
+    };
+    let parts = u.names.join(l.pick(texts::list::SEPARATOR));
+    let opened = said::opened(l, &parts, &u.folder);
+    let why = match (&u.failed, u.partial) {
+        (Some(why), true) => said::partial(l, why),
+        (Some(why), false) => said::failed(l, why),
+        (None, _) => l.pick(said::UNKNOWN).to_string(),
+    };
+    let mut y = widgets::list(&mut c, t, f, top, &[standing(title, RED, Icon::Restore, &opened)]).bottom;
+    y = widgets::footnote(&mut c, t, f, y, &why);
+    y = widgets::footnote(&mut c, t, f, y, l.pick(said::MIXED));
+    y = widgets::footnote(&mut c, t, f, y, &said::attempts(l, u.attempts.to_string()));
+    // Restoring again goes as the note says internal storage was being
+    // restored; mirrored, merging instead is offered besides; not known,
+    // the user chooses, merging first.
+    use crate::app::UnfinishedMedia as Media;
+    let again = |label: crate::lang::Text, mirror: bool| (Row::new(l.pick(label)).icon(PURPLE, Icon::Restore).trail(Trail::Arrow), Action::RetryRestore(mirror));
+    let retries = match u.media {
+        Media::None => vec![again(said::RETRY, false)],
+        Media::Merge => {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(said::WAS_MERGE));
+            vec![again(said::RETRY_MERGE, false)]
+        }
+        Media::Mirror => {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(said::WAS_MIRROR));
+            y = widgets::footnote(&mut c, t, f, y, l.pick(said::SWITCH_NOTE));
+            vec![again(said::RETRY_MIRROR, true), again(said::RETRY_SWITCH, false)]
+        }
+        Media::Unknown => {
+            y = widgets::footnote(&mut c, t, f, y, l.pick(said::MEDIA_UNKNOWN));
+            vec![again(said::RETRY_MERGE, false), again(said::RETRY_MIRROR, true)]
+        }
+    };
+    let log = l.pick(if s.unfinished_log { said::HIDE_LOG } else { said::LOG });
+    let (mut rows, mut acts): (Vec<Row>, Vec<Action>) = retries.into_iter().unzip();
+    rows.extend([
+        Row::new(log).icon(ORANGE, Icon::Log).trail(Trail::None),
+        Row::new(l.pick(said::CLOSE)).trail(Trail::None),
+        Row::new(l.pick(said::START_ANYWAY)).tint(t.pal.danger).trail(Trail::None),
+    ]);
+    acts.extend([Action::RestoreLog, Action::Dismiss, Action::AskStartAnyway]);
+    let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
+    out.extend(hits(&list.rows, &acts));
+    y = list.bottom;
+    if s.unfinished_log {
+        let text = u.log.as_deref().unwrap_or(l.pick(said::NO_LOG));
+        y = widgets::footnote(&mut c, t, f, y, text);
+    }
+    if s.asking_start {
+        let ask = widgets::footnote(&mut c, t, f, y, l.pick(said::START_ANYWAY_NOTE));
+        let (label, danger) = confirm_label(Confirm::StartAnyway, cx.state);
+        let track = widgets::confirm(&mut c, t, f, ask + t.m.dp(24.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::StartAnyway) });
+        y = track.y + track.h;
+    }
+    Frame::new(t, fit(c, t, y), out, title, top)
+}
+
+/// A storage warning's title: which place, and what of it (dev8.3).
+fn warning_title(l: Lang, kind: WarningKind, place: Place) -> String {
+    let place = place_name(l, place);
+    match kind {
+        WarningKind::WriteOut => texts::warnings::write_out(l, place),
+        WarningKind::ReadOnly => texts::warnings::read_only(l, place),
+        WarningKind::TakenOut => texts::warnings::taken_out(l, place),
+    }
+}
+
+/// What may be wrong with what a card or a USB drive holds, each warning
+/// whole: what it means, what the system said, how many times, and what
+/// ends it. One of what may be lost goes once the user says they have read
+/// it; one of a place not safe to take out stays until it is safe, and the
+/// mount page, where it is ejected, is offered (dev8.3).
+pub fn storage_warnings(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    use texts::warnings as said;
+    let title = l.pick(said::TITLE);
+    if s.storage_warnings.is_empty() {
+        let y = widgets::paragraph(&mut c, t, f, top, l.pick(said::NONE));
+        return Frame::new(t, fit(c, t, y), out, title, top);
+    }
+    let mut y = top;
+    for (k, w) in s.storage_warnings.iter().enumerate() {
+        let heading = warning_title(l, w.kind, w.place);
+        let (color, note) = match w.kind {
+            WarningKind::WriteOut => (RED, said::WRITE_OUT_NOTE),
+            WarningKind::ReadOnly => (ORANGE, said::READ_ONLY_NOTE),
+            WarningKind::TakenOut => (RED, said::TAKEN_OUT_NOTE),
+        };
+        let at = if k == 0 { y } else { y + t.m.card_gap };
+        y = widgets::list(&mut c, t, f, at, &[standing(&heading, color, Icon::Mount, l.pick(note))]).bottom;
+        y = widgets::footnote(&mut c, t, f, y, &said::why(l, &w.why));
+        if w.times > 1 {
+            y = widgets::footnote(&mut c, t, f, y, &said::times(l, w.times.to_string()));
+        }
+        let (row, action) = match w.kind.read_away() {
+            true => (Row::new(l.pick(said::READ)).trail(Trail::None), Action::ReadWarning(w.id)),
+            false => (Row::new(l.pick(texts::page::MOUNT)).icon(SLATE, Icon::Mount).trail(Trail::Arrow), Action::Open(Screen::Mount)),
+        };
+        let list = widgets::list(&mut c, t, f, y + t.m.dp(8.0), &[row]);
+        out.extend(hits(&list.rows, &[action]));
+        y = list.bottom;
+    }
+    Frame::new(t, fit(c, t, y), out, title, top)
 }
 
 /// Tools for the experienced.
@@ -2668,11 +3150,18 @@ pub fn files(cx: &Ctx) -> Frame {
 pub fn choose(cx: &Ctx, place: Place) -> Frame {
     let (s, l) = (cx.state, cx.state.lang);
     let unreadable;
-    let absent = match (place, &s.usb_drive) {
-        (Place::UsbDrive, None) => Some((l.pick(texts::choose::NO_USB_DRIVE), l.pick(texts::choose::CONNECT_USB_DRIVE))),
-        (Place::UsbDrive, Some(UsbDrive::Unreadable(why))) => {
+    let absent = match (place, &s.usb_drive, &s.sd_card) {
+        (Place::UsbDrive, None, _) => Some((l.pick(texts::choose::NO_USB_DRIVE), l.pick(texts::choose::CONNECT_USB_DRIVE))),
+        (Place::UsbDrive, Some(UsbDrive::Ejected), _) => Some((l.pick(texts::usb_drive::EJECTED), l.pick(texts::choose::USB_DRIVE_PUT_BACK))),
+        (Place::UsbDrive, Some(UsbDrive::Unreadable(why)), _) => {
             unreadable = texts::choose::usb_drive_format(l, why);
             Some((l.pick(texts::usb_drive::UNREADABLE), unreadable.as_str()))
+        }
+        (Place::SdCard, _, None) => Some((l.pick(texts::choose::NO_SD_CARD), l.pick(texts::choose::INSERT_SD_CARD))),
+        (Place::SdCard, _, Some(UsbDrive::Ejected)) => Some((l.pick(texts::sd_card::EJECTED), l.pick(texts::choose::SD_CARD_PUT_BACK))),
+        (Place::SdCard, _, Some(UsbDrive::Unreadable(why))) => {
+            unreadable = texts::choose::sd_card_format(l, why);
+            Some((l.pick(texts::sd_card::UNREADABLE), unreadable.as_str()))
         }
         _ => None,
     };
@@ -2823,6 +3312,26 @@ pub fn permissions(cx: &Ctx) -> Frame {
         y = list.bottom;
     }
     Frame::new(t, fit(c, t, y), out, l.pick(texts::files::CHANGE_PERMISSIONS), top)
+}
+
+/// The date and time: how they are known, and setting them by hand, typed
+/// as `2026-11-29 14:05` on the clock of the zone chosen.
+pub fn set_time(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    use texts::clock as said;
+    let how = match s.clock {
+        Clock::Unknown | Clock::NotTold => l.pick(said::STATUS_UNKNOWN).to_string(),
+        Clock::Android => l.pick(said::STATUS_ANDROID).to_string(),
+        Clock::ByHand { set } => said::status_by_hand(l, fmt::datetime(l, set, s.zone())),
+    };
+    let y = widgets::footnote(&mut c, t, f, top, &how);
+    let (y, caret) = widgets::text_field(&mut c, t, f, y, &s.time_text);
+    widgets::footnote(&mut c, t, f, y, &said::format(l, s.zone_name()));
+    keyboard_hits(&mut c, t, f, s, l.pick(said::SET), &mut out);
+    Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(said::TITLE), top) }
 }
 
 /// A new name for the entry the file page shows, typed on the keyboard.
@@ -3395,6 +3904,12 @@ pub fn erase(cx: &Ctx) -> Frame {
     if let (true, Some(reason)) = (e.asked, &s.asked.reason) {
         y = widgets::info_card(&mut c, t, f, y + t.m.dp(12.0), &[(l.pick(texts::installing::REASON), reason.clone())]);
     }
+    // The data partition erased but for its keys, even in part: Android is
+    // not to be started before Data is restored or the phone reset.
+    if begun && e.outcome.is_some() && e.parts.contains(&crate::app::Part::DataKeepingKeys) {
+        use texts::wipe::advanced as said;
+        y = widgets::list(&mut c, t, f, y + t.m.card_gap, &[standing(l.pick(said::DATA_WARNING_TITLE), RED, Icon::Wipe, l.pick(said::DATA_WARNING))]).bottom;
+    }
     if failed || (!e.asked && e.outcome.is_some()) {
         let below = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
         y = afterwards(&mut c, t, f, l, below, e.asked, &mut out);
@@ -3457,7 +3972,7 @@ mod tests {
 
     fn job(restore: bool, checks: bool) -> BackupJob {
         let plan = vec![("boot".into(), 200), ("system".into(), 800)];
-        BackupJob { restore, place: Place::Storage, checks, plan, at: None, outcome: None, stopping: false }
+        BackupJob { restore, place: Place::Storage, checks, plan, at: None, outcome: None, stopping: false, again: None, question: None, mirror: None }
     }
 
     fn at(item: usize, done: u64, of: u64, checking: bool) -> BackupAt {
@@ -3498,8 +4013,19 @@ mod tests {
         assert_eq!(states(&b), ["正在校验 25%", "已备份"]);
         b.outcome = Some(BackupEnd::Failed("the backup does not hold what was stored".into()));
         assert_eq!(states(&b), ["未完成", "未校验"]);
-        b.outcome = Some(BackupEnd::Saved("20261021-141639".into()));
+        b.outcome = Some(BackupEnd::Saved { name: "20261021-141639".into(), failed_check: None, notes: Vec::new() });
         assert_eq!(states(&b), ["已校验", "已校验"]);
+        // Kept, but its check failed on the part it was checking.
+        b.outcome = Some(BackupEnd::Saved { name: "20261021-141639".into(), failed_check: Some("check boot: malformed pax extension".into()), notes: Vec::new() });
+        assert_eq!(states(&b), ["未完成", "未校验"]);
+        // Checked again: one pass, the check.
+        let mut again = job(false, true);
+        again.again = Some("20261021-141639".into());
+        again.at = Some(at(1, 400, 800, true));
+        assert_eq!(states(&again), ["已校验", "正在校验 50%"]);
+        assert_eq!(job_progress(&again, &again.at.unwrap()).0, 0.6, "a check again goes once over the parts");
+        again.outcome = Some(BackupEnd::Checked(Ok(())));
+        assert_eq!(states(&again), ["已校验", "已校验"]);
         let mut r = job(true, true);
         r.at = Some(at(1, 0, 800, true));
         assert_eq!(states(&r), ["已校验", "正在校验 0%"]);

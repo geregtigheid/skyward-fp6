@@ -266,18 +266,18 @@ mod tests {
         app.act(Action::AddNetwork, 0);
         app.frame(&f, &i);
         light_on(&mut app, &f, &i, Stop::Hit(Action::ChooseSecurity));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         assert!(app.state.adding.as_ref().unwrap().choosing);
         let t = app.theme();
         let stops: Vec<Stop> = focus::spots(&t, app.frame(&f, &i)).iter().map(|s| s.stop).collect();
         let pick = |s| Stop::Hit(Action::PickSecurity(s));
         assert_eq!(stops, [Stop::Back, pick(Security::Open), pick(Security::Psk), pick(Security::Sae)], "only the list and back");
         light_on(&mut app, &f, &i, pick(Security::Sae));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         let a = app.state.adding.clone().unwrap();
         assert_eq!((a.security, a.choosing), (Security::Sae, false));
         light_on(&mut app, &f, &i, Stop::Hit(Action::ChooseSecurity));
-        press(&mut app, Key::Power, 0);
+        hold_power(&mut app, 0);
         press(&mut app, Key::Back, 0);
         assert_eq!((app.screen(), app.state.adding.as_ref().unwrap().choosing), (Screen::WlanAdd, false));
     }

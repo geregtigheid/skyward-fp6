@@ -106,7 +106,7 @@ pub(super) fn opened(screen: Screen, f: &Fonts, i: &DeviceInfo) -> App {
 /// unless it discharges.
 pub(super) fn battery_at(level: u8, charge: Charge) -> skyward_info::Battery {
     let plugged = charge != Charge::Discharging;
-    skyward_info::Battery { level, charge, temp: Some(352), health: None, cycles: None, design: None, full: None, voltage: None, quick: false, plugged }
+    skyward_info::Battery { level, charge, temp: Some(352), health: None, cycles: None, design: None, full: None, voltage: None, quick: false, plugged, input: None, power: None }
 }
 
 /// The grey of the screen's pixel at (`x`, `y`).
@@ -189,6 +189,24 @@ pub(super) fn sideloading(f: &Fonts, i: &DeviceInfo) -> App {
     assert_eq!(app.state.install, Install::Starting);
     app.install(Event::Waiting, 0);
     app
+}
+
+/// The panel goes off, as it does once its time runs out: the power key
+/// lights a control on a page with one to light rather than turn it off.
+pub(super) fn go_dark(app: &mut App, now: u64) {
+    app.sleep(now);
+}
+
+/// Hold the power key on what the volume keys chose for as long as it takes
+/// to work it (dev8.1), and let it go; what came of it, but for the tick of
+/// the motor as it is held long enough.
+pub(super) fn hold_power(app: &mut App, now: u64) -> Vec<Effect> {
+    let mut fx = app.key(Key::Power, now);
+    fx.extend(app.tick(now + CHORD_MS));
+    fx.extend(app.tick(now + POWER_HOLD_MS));
+    fx.extend(app.key_up(Key::Power, now + POWER_HOLD_MS + 1));
+    fx.retain(|e| *e != Effect::Haptic);
+    fx
 }
 
 /// Press `key` and let it go.

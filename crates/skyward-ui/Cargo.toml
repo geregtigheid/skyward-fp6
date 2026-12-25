@@ -7,6 +7,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+# Skyward FP6: updating Skyward from its releases on GitHub. The FP6 build
+# leaves it out: no page offers it, nothing asks GitHub, and no setting
+# turns it on. The code stays for whoever maintains the upstream port.
+[features]
+self-update = []
+
 [dependencies]
 anyhow = { workspace = true }
 ab_glyph = "0.2.32"

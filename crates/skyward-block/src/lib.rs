@@ -13,6 +13,7 @@ pub mod mount;
 pub mod probe;
 pub mod tools;
 pub mod usb;
+pub mod writers;
 
 pub const BY_NAME: &str = "/dev/block/by-name";
 

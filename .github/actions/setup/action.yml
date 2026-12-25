@@ -4,6 +4,15 @@ description: >-
   builds, the Android NDK the recovery is built with, and cargo-ndk, built
   from its source on crates.io.
 
+# The port's one input: a job whose target/ holds firmware or images caches
+# only cargo's registry and installed tools. The NDK action keeps no cache of
+# its own (its local-cache input is left at false).
+inputs:
+  cache-targets:
+    description: Whether rust-cache keeps target/ as well; "false" for a job that puts firmware there
+    required: false
+    default: "true"
+
 runs:
   using: composite
   steps:
@@ -11,6 +20,8 @@ runs:
       shell: bash
       run: rustup toolchain install
     - uses: Swatinem/rust-cache@v2
+      with:
+        cache-targets: ${{ inputs.cache-targets }}
     - name: Install the Android NDK
       id: ndk
       uses: nttld/setup-ndk@v1

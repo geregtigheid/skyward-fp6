@@ -29,6 +29,12 @@ tempfile = "3.27.0"
 # server, reading only what that partition takes, and reads the other
 # partitions where they lie in it.
 unpayload = { version = "0.1.2", default-features = false, features = ["http"] }
+# A factory package keeps the partitions' images as files in a zip, and the
+# recovery partition is read out of it on its server with range requests:
+# the same HTTP client and zip reader, at the same versions and features,
+# as the rest of the workspace already builds.
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 serde_json = "1.0.145"

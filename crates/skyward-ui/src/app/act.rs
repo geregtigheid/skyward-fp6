@@ -77,6 +77,12 @@ impl App {
                     return vec![Effect::FileTransfer(now_on)];
                 }
             }
+            Action::Eject(place) => {
+                if self.state.eject_failure.take().is_some() {
+                    self.refresh();
+                }
+                return vec![Effect::Eject(place)];
+            }
             Action::MountToggle(i) => {
                 if self.state.mount_failure.take().is_some() {
                     self.refresh();
@@ -147,7 +153,7 @@ impl App {
                     self.refresh();
                 }
             }
-            Action::RebootTo(target) => return vec![Effect::Reboot(target)],
+            Action::RebootTo(target) => return self.reboot(target, now),
             Action::EnterRecovery => return vec![Effect::EnterRecovery],
             Action::Dismiss => {
                 self.stack = vec![(Screen::Home, 0.0, Focus::Unset)];
@@ -200,6 +206,93 @@ impl App {
             }
             Action::AskDelete => {
                 self.state.asking_delete = true;
+                self.state.confirm = 0.0;
+                self.refresh();
+            }
+            // A backup is checked where it can be read now.
+            Action::CheckBackup => {
+                let (entry, _) = self.state.restore.as_ref().expect("the restore page shows a backup");
+                if !self.state.place_open(entry.place) {
+                    self.say(l.pick(texts::toast::BACKUP_NOT_FOUND), now);
+                    return Vec::new();
+                }
+                return vec![Effect::CheckBackup { place: entry.place, name: entry.name.clone() }];
+            }
+            // Restoring again goes through the backup's own page, with all
+            // its checks, once its place is looked in.
+            Action::RetryRestore(mirror) => {
+                // Internal storage is restored again as the page says, the
+                // Advanced way, which shows how; without it, the Classic.
+                // The restore not ended is the one to restore again; where
+                // its note is not known yet, the end of a restore offers
+                // the backup it restored, with the parts it wrote (dev8.3).
+                let again = match (&self.state.unfinished, &self.state.restore) {
+                    (Some(u), _) => (u.place, u.name.clone(), u.parts),
+                    (None, Some((entry, parts))) if self.screen() == Screen::BackupJob => (entry.place, entry.name.clone(), *parts),
+                    _ => {
+                        self.notes.push(format!("restoring again was asked on the {:?} page with no restore to do again", self.screen()));
+                        self.say(l.pick(texts::toast::BACKUP_NOT_FOUND), now);
+                        return Vec::new();
+                    }
+                };
+                let media = again.2[MEDIA_PART];
+                self.state.advanced_restore = media;
+                self.state.media_mirror = media && mirror;
+                self.state.retry = Some(again);
+                // The list of backups, open further down, is gone back to:
+                // the pages of the restore just ended leave with what they
+                // showed, and the restore begins again from where the
+                // first began (dev8.3).
+                self.open(Screen::Restore);
+                return vec![self.find_backups()];
+            }
+            Action::ReadWarning(id) => self.read_warning(id),
+            Action::RestoreLog => {
+                self.state.unfinished_log = !self.state.unfinished_log;
+                self.refresh();
+            }
+            Action::AdvancedWipePart(k) => {
+                self.state.advanced_wipe[k] = !self.state.advanced_wipe[k];
+                self.state.confirm = 0.0;
+                self.refresh();
+            }
+            // Another way to restore starts merging: mirroring is never
+            // carried over unseen.
+            Action::RestoreMode(advanced) => {
+                self.state.advanced_restore = advanced;
+                self.state.media_mirror = false;
+                self.refresh();
+            }
+            // Both ways start with nothing ticked and nothing slid.
+            Action::WipeMode(advanced) => {
+                self.state.wipe = [false; WIPES.len()];
+                self.state.advanced_wipe = [false; ADVANCED_WIPES.len()];
+                self.state.confirm = 0.0;
+                self.open(if advanced { Screen::AdvancedWipe } else { Screen::Wipe });
+            }
+            Action::MediaMirror(mirror) => {
+                self.state.media_mirror = mirror;
+                self.refresh();
+            }
+            Action::MirrorGo(go) => {
+                if let Some(job) = self.state.backup_job.as_mut()
+                    && job.mirror.take().is_some()
+                {
+                    self.refresh();
+                    return vec![Effect::MirrorGo(go)];
+                }
+            }
+            // The answer goes once; the page stops asking at once.
+            Action::Answer(answer) => {
+                if let Some(job) = self.state.backup_job.as_mut()
+                    && job.question.take().is_some()
+                {
+                    self.refresh();
+                    return vec![Effect::Answer(answer)];
+                }
+            }
+            Action::AskStartAnyway => {
+                self.state.asking_start = true;
                 self.state.confirm = 0.0;
                 self.refresh();
             }
@@ -279,6 +372,10 @@ impl App {
             Action::RestorePart(k) => {
                 let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
                 parts[k].toggle();
+                // Internal storage chosen again starts merging.
+                if k == MEDIA_PART && !parts[k] {
+                    self.state.media_mirror = false;
+                }
                 self.refresh();
             }
             Action::StopBackup => {
@@ -532,6 +629,7 @@ impl App {
                 return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
             }
             // Asking takes a network, which the WLAN page joins.
+            Action::CheckSkyward | Action::UpdateSkyward if !crate::SELF_UPDATE => {}
             Action::CheckSkyward => {
                 if !self.state.online() {
                     self.open(Screen::Wlan);
@@ -582,6 +680,7 @@ impl App {
             Screen::Search => &mut self.state.search,
             Screen::Decrypt => &mut self.state.code,
             Screen::Rename => &mut self.state.new_name,
+            Screen::SetTime => &mut self.state.time_text,
             Screen::WlanPassword => &mut self.state.password,
             Screen::WlanAdd => {
                 let a = self.state.adding.as_mut().expect("the page adds a network");
@@ -630,6 +729,12 @@ impl App {
                     let code = std::mem::take(&mut self.state.code);
                     return self.unlock(code);
                 }
+                // A time that does not read is turned down here; one that
+                // does is set, on the clock of the zone chosen.
+                Screen::SetTime => match fmt::read_typed_time(&self.state.time_text, self.state.zone()) {
+                    Some(unix) => return vec![Effect::SetTime(unix)],
+                    None => self.say(l.pick(texts::clock::TYPE_IT), now),
+                },
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {
@@ -704,11 +809,36 @@ impl App {
         Vec::new()
     }
 
+    /// Restart to `target`; to the system, not while a restore that did
+    /// not end keeps the phone here: its page opens instead, to choose
+    /// what to do. The phone would start in the recovery again anyway.
+    pub(super) fn reboot(&mut self, target: Target, now: u64) -> Vec<Effect> {
+        if target == Target::System && self.state.unfinished.is_some() {
+            self.say(self.state.lang.pick(texts::toast::RESTORE_FIRST), now);
+            if self.screen() != Screen::RestoreUnfinished {
+                self.open(Screen::RestoreUnfinished);
+            }
+            return Vec::new();
+        }
+        vec![Effect::Reboot(target)]
+    }
+
     /// What a swipe-to-confirm control slid to its end does.
     pub(super) fn confirmed(&mut self, which: Confirm, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
-            Confirm::Reboot => fx.push(Effect::Reboot(TARGETS[self.state.reboot])),
+            Confirm::Reboot => fx.extend(self.reboot(TARGETS[self.state.reboot], now)),
+            Confirm::StartAnyway => fx.push(Effect::StartAnyway),
+            // The Advanced wipe erases what it has ticked; as the Classic
+            // one's parts, nothing of it is erased while a user's own files
+            // are locked, which the runtime finds.
+            Confirm::AdvancedWipe => {
+                let chosen: Vec<Wipe> = ADVANCED_WIPES.iter().zip(self.state.advanced_wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
+                match chosen.is_empty() {
+                    true => self.say(l.pick(texts::toast::CHOOSE_WIPE), now),
+                    false => fx.push(Effect::Wipe(chosen)),
+                }
+            }
             Confirm::Wipe => {
                 let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
                 match chosen.is_empty() {
@@ -739,11 +869,16 @@ impl App {
                 } else if s.place_open(s.backup_to) {
                     None
                 } else {
-                    Some(match (s.backup_to, &s.usb_drive) {
-                        (Place::Storage, _) if s.data == Data::Erased => DATA_ERASED,
-                        (Place::Storage, _) => DECRYPT_FIRST,
-                        (Place::UsbDrive, Some(UsbDrive::Unreadable(_))) => USB_DRIVE_UNREADABLE,
-                        (Place::UsbDrive, _) => USB_DRIVE_WANTED,
+                    // A place not open is never stood in for by another:
+                    // a backup meant for a card does not go into internal
+                    // storage because the card is out.
+                    Some(match (s.backup_to, &s.usb_drive, &s.sd_card) {
+                        (Place::Storage, _, _) if s.data == Data::Erased => DATA_ERASED,
+                        (Place::Storage, _, _) => DECRYPT_FIRST,
+                        (Place::UsbDrive, Some(UsbDrive::Unreadable(_)), _) => USB_DRIVE_UNREADABLE,
+                        (Place::UsbDrive, _, _) => USB_DRIVE_WANTED,
+                        (Place::SdCard, _, Some(UsbDrive::Unreadable(_))) => SD_CARD_UNREADABLE,
+                        (Place::SdCard, _, _) => SD_CARD_WANTED,
                     })
                 };
                 let backup = Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify: s.verify };
@@ -753,8 +888,12 @@ impl App {
                 }
             }
             Confirm::Restore => {
-                let (entry, parts) = self.state.restore.as_ref().expect("the restore page shows a backup");
-                let restore = Effect::Restore { place: entry.place, name: entry.name.clone(), parts: *parts };
+                let (entry, chosen) = self.state.restore.as_ref().expect("the restore page shows a backup");
+                // The Advanced way restores all the Classic does; it alone
+                // mirrors, and only internal storage.
+                let parts = *chosen;
+                let mirror = self.state.advanced_restore && self.state.media_mirror && parts[MEDIA_PART];
+                let restore = Effect::Restore { place: entry.place, name: entry.name.clone(), parts, mirror };
                 // The files of the data partition and of internal storage go
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
@@ -769,10 +908,17 @@ impl App {
                     fx.push(restore);
                 }
             }
-            Confirm::DeleteBackup => {
-                let (entry, _) = self.state.restore.as_ref().expect("the restore page shows a backup");
-                fx.push(Effect::DeleteBackup { place: entry.place, name: entry.name.clone() });
-            }
+            // On the page of a backup just made that did not pass its
+            // check, that backup; on the restore page, the one it shows.
+            Confirm::DeleteBackup => match (self.screen(), &self.state.backup_job) {
+                (Screen::BackupJob, Some(BackupJob { place, outcome: Some(BackupEnd::Saved { name, .. }), .. })) => {
+                    fx.push(Effect::DeleteBackup { place: *place, name: name.clone() })
+                }
+                _ => {
+                    let (entry, _) = self.state.restore.as_ref().expect("the restore page shows a backup");
+                    fx.push(Effect::DeleteBackup { place: entry.place, name: entry.name.clone() });
+                }
+            },
             Confirm::Slot => match (&self.state.boot_slots, self.state.next_slot) {
                 (Some(Ok(slots)), Some(pick)) if pick != slots.active => fx.push(Effect::SetSlot(pick)),
                 (Some(Ok(slots)), _) => self.say(&texts::toast::slot_already_next(l, slots.active.letter()), now),

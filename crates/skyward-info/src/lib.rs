@@ -123,6 +123,94 @@ pub struct Battery {
     /// A charger or a computer powers the phone, by cable or wirelessly: a
     /// power supply besides the battery is online.
     pub plugged: bool,
+    /// What the charger or computer feeds in, as read just now; taken out
+    /// by a [`PowerMeter`] before the battery is compared or shown.
+    pub input: Option<Input>,
+    /// What it fed in over the last seconds, as a [`PowerMeter`] averages
+    /// it: none where it cannot be told.
+    pub power: Option<ChargePower>,
+}
+
+/// What a power supply besides the battery feeds in: its current in µA and
+/// its voltage in µV, as its driver measures them, and which it is with
+/// the kind of source it found (on the FP6, `usb` and `CDP` from a
+/// computer's port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    pub current: i64,
+    pub voltage: i64,
+    pub source: String,
+}
+
+/// How fast a charger charges, by the power it feeds in: the recovery's own
+/// bands, not those of any USB standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speed {
+    /// Under 2 W.
+    Slow,
+    /// 2 W up to 4 W.
+    Normal,
+    /// 4 W up to 7.5 W.
+    Fast,
+    /// Over 7.5 W.
+    VeryFast,
+}
+
+/// The power fed in, averaged, in tenths of a watt, and its band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargePower {
+    pub tenths: u32,
+    pub speed: Speed,
+}
+
+impl ChargePower {
+    fn of(watts: f64) -> ChargePower {
+        let speed = match watts {
+            w if w < 2.0 => Speed::Slow,
+            w if w < 4.0 => Speed::Normal,
+            w if w <= 7.5 => Speed::Fast,
+            _ => Speed::VeryFast,
+        };
+        ChargePower { tenths: (watts * 10.0).round() as u32, speed }
+    }
+}
+
+/// Averages what the charger feeds in over the last [`PowerMeter::WINDOW_MS`]:
+/// its current times its voltage, each reading that holds up, the voltage
+/// as measured rather than taken as 5 V. A reading out of what a USB port
+/// gives counts for nothing, so none is made up; another source, or the
+/// cable out, starts the average afresh.
+#[derive(Debug, Default)]
+pub struct PowerMeter {
+    samples: std::collections::VecDeque<(u64, f64)>,
+    source: Option<String>,
+}
+
+impl PowerMeter {
+    pub const WINDOW_MS: u64 = 10_000;
+
+    /// Take the reading `battery` carries, made at `now` ms, out of it and
+    /// into the average, and give it the average as shown: only while it
+    /// charges.
+    pub fn take(&mut self, now: u64, battery: &mut Battery) {
+        let input = battery.input.take();
+        let source = input.as_ref().filter(|_| battery.plugged).map(|i| i.source.clone());
+        if source.is_none() || source != self.source {
+            self.samples.clear();
+            self.source = source;
+        }
+        if let Some(i) = input.filter(|_| battery.plugged)
+            && (1..=10_000_000).contains(&i.current)
+            && (3_000_000..=25_000_000).contains(&i.voltage)
+        {
+            self.samples.push_back((now, i.current as f64 * i.voltage as f64 / 1e12));
+        }
+        while self.samples.front().is_some_and(|(at, _)| at + Self::WINDOW_MS <= now) {
+            self.samples.pop_front();
+        }
+        let average = (!self.samples.is_empty()).then(|| self.samples.iter().map(|(_, w)| w).sum::<f64>() / self.samples.len() as f64);
+        battery.power = average.filter(|_| battery.charge == Charge::Charging).map(ChargePower::of);
+    }
 }
 
 impl Battery {
@@ -418,16 +506,24 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
     dirs.sort();
     let mut first = None;
     let mut plugged = false;
+    let mut fed = None;
     for dir in dirs {
         match read_opt(dir.join("type"))?.as_deref() {
             Some("Battery") => {
                 first.get_or_insert(dir);
             }
-            Some(_) => plugged |= online(&dir)?,
-            None => {}
+            Some(_) if online(&dir)? => {
+                plugged = true;
+                fed.get_or_insert(dir);
+            }
+            Some(_) | None => {}
         }
     }
     let Some(dir) = first else { return Ok(None) };
+    let input = match &fed {
+        Some(supply) => input(supply)?,
+        None => None,
+    };
     let charge = match read(dir.join("status"))?.as_str() {
         "Charging" => Charge::Charging,
         "Discharging" => Charge::Discharging,
@@ -449,7 +545,23 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         // turbo and super, which the stock SystemUI all counts quick.
         quick: parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?.is_some_and(|k| (1..=4).contains(&k)),
         plugged,
+        input,
+        power: None,
     }))
+}
+
+/// What the online power supply in `dir` feeds in, where it measures both
+/// its current and its voltage; the kind of source is the one its
+/// `usb_type` marks in brackets, where it lists them.
+fn input(dir: &Path) -> Result<Option<Input>> {
+    let (Some(current), Some(voltage)) = (parse_opt::<i64>(dir.join("current_now"), "current_now")?, parse_opt::<i64>(dir.join("voltage_now"), "voltage_now")?) else {
+        return Ok(None);
+    };
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let kind = read_opt(dir.join("usb_type"))?
+        .and_then(|types| types.split_whitespace().find(|t| t.starts_with('[')).map(|t| t.trim_matches(['[', ']']).to_string()))
+        .unwrap_or_default();
+    Ok(Some(Input { current, voltage, source: format!("{name} {kind}") }))
 }
 
 /// Whether the power supply in `dir` says a charger or a computer is
@@ -474,6 +586,79 @@ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn charging_at(current: i64, voltage: i64, charge: Charge, source: &str) -> Battery {
+        Battery {
+            level: 64,
+            charge,
+            temp: None,
+            health: None,
+            cycles: None,
+            design: None,
+            full: None,
+            voltage: None,
+            quick: false,
+            plugged: true,
+            input: Some(Input { current, voltage, source: source.into() }),
+            power: None,
+        }
+    }
+
+    /// What the FP6 read in Skyward dev4 on a laptop's port (usb, CDP): about
+    /// 0.6 A at 4.8 V, 2.9 W, then 0.15 A at 5.0 V once full.
+    #[test]
+    fn the_power_a_charger_feeds_in_is_averaged_over_ten_seconds_and_banded() {
+        let mut meter = PowerMeter::default();
+        let fp6 = [(616_000, 4_785_000), (625_000, 4_781_000), (628_000, 4_786_000), (644_000, 4_792_000), (597_000, 4_784_000)];
+        let mut shown = None;
+        for (k, (i, u)) in fp6.iter().enumerate() {
+            let mut b = charging_at(*i, *u, Charge::Charging, "usb CDP");
+            meter.take(k as u64 * 1000, &mut b);
+            assert_eq!(b.input, None, "the raw reading goes into the meter");
+            shown = b.power;
+        }
+        assert_eq!(shown, Some(ChargePower { tenths: 30, speed: Speed::Normal }), "2.96 W averaged: charging");
+        let mut full = charging_at(153_000, 5_026_000, Charge::Full, "usb CDP");
+        meter.take(6000, &mut full);
+        assert_eq!(full.power, None, "a full battery is not charging, whatever comes in");
+        // A source that feeds more replaces the average once the window has
+        // passed: the old readings go out after ten seconds.
+        for k in 0..10 {
+            let mut b = charging_at(1_600_000, 5_000_000, Charge::Charging, "usb CDP");
+            meter.take(20_000 + k * 1000, &mut b);
+            shown = b.power;
+        }
+        assert_eq!(shown, Some(ChargePower { tenths: 80, speed: Speed::VeryFast }));
+    }
+
+    #[test]
+    fn another_source_or_the_cable_out_starts_afresh_and_nothing_is_made_up() {
+        let mut meter = PowerMeter::default();
+        let mut b = charging_at(1_000_000, 5_000_000, Charge::Charging, "usb DCP");
+        meter.take(0, &mut b);
+        assert_eq!(b.power, Some(ChargePower { tenths: 50, speed: Speed::Fast }));
+        // PD raised the voltage: the product, not 5 V.
+        let mut pd = charging_at(1_000_000, 9_000_000, Charge::Charging, "usb PD");
+        meter.take(1000, &mut pd);
+        assert_eq!(pd.power, Some(ChargePower { tenths: 90, speed: Speed::VeryFast }), "a new source, a new average");
+        let mut out = Battery { plugged: false, charge: Charge::Discharging, ..charging_at(0, 0, Charge::Discharging, "usb PD") };
+        meter.take(2000, &mut out);
+        assert_eq!(out.power, None, "no charging shown with the cable out");
+        for (current, voltage) in [(0, 5_000_000), (-300_000, 5_000_000), (500_000, 0), (500_000, 900_000), (20_000_000, 5_000_000)] {
+            let mut odd = charging_at(current, voltage, Charge::Charging, "usb SDP");
+            meter.take(3000, &mut odd);
+            assert_eq!(odd.power, None, "{current} µA at {voltage} µV holds nothing up");
+        }
+        let mut none = Battery { input: None, ..charging_at(0, 0, Charge::Charging, "usb SDP") };
+        meter.take(4000, &mut none);
+        assert_eq!(none.power, None, "nothing read, nothing shown");
+    }
+
+    #[test]
+    fn the_bands_meet_where_the_recovery_puts_them() {
+        let band = |w: f64| ChargePower::of(w).speed;
+        assert_eq!([band(1.99), band(2.0), band(3.99), band(4.0), band(7.5), band(7.51)], [Speed::Slow, Speed::Normal, Speed::Normal, Speed::Fast, Speed::Fast, Speed::VeryFast]);
+    }
 
     #[test]
     fn cpulist_ranges_and_singles() {

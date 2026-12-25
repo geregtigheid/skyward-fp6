@@ -14,8 +14,9 @@ pub enum Source {
     Computer,
     /// A file chosen in a place.
     File(Place),
-    /// A file opened in the file manager; `drive` for one on the USB drive.
-    Opened { drive: bool },
+    /// A file opened in the file manager, `on` the place it is in: a USB
+    /// drive or a card for one on either, internal storage for any other.
+    Opened { on: Place },
     /// A package on the phone the system asked to be installed before the
     /// recovery started; `security` for a security update.
     Asked { security: bool },
@@ -296,7 +297,15 @@ impl App {
     /// Install the file of `size` bytes at the full `path`, opened in the
     /// file manager, as a file chosen in a place installs.
     pub(super) fn install_opened(&mut self, path: String, size: u64, now: u64) -> Vec<Effect> {
-        let source = Source::Opened { drive: std::path::Path::new(&path).starts_with(USB_DRIVE) };
+        let at = std::path::Path::new(&path);
+        let on = if at.starts_with(USB_DRIVE) {
+            Place::UsbDrive
+        } else if at.starts_with(SD_CARD) {
+            Place::SdCard
+        } else {
+            Place::Storage
+        };
+        let source = Source::Opened { on };
         let name = file_name(&path);
         self.install_named(source, name, size, Effect::InstallPath(path), now)
     }

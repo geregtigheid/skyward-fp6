@@ -14,9 +14,30 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
         "vendor_boot" => "/lib/modules",
         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
         "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+        "system_dlkm" => {
+            let release = fs::read_to_string(KERNEL_RELEASE).unwrap_or_default();
+            return Ok(system_dlkm(Path::new("/"), release.trim()));
+        }
         _ => bail!("unknown module source {source:?}"),
     }))
+}
+
+/// Where the kernel says which release it is.
+const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
+
+/// The folder of the kernel's own modules in system_dlkm under `root`. A
+/// kernel of android15 or later keeps them all in one folder; one of
+/// android14 and before, as the FP6's 6.1, keeps them as
+/// the kernel's build tree lays them out, in a folder named after its
+/// release, its modules.dep naming them from there. The older folder is
+/// taken only where it is there and the newer is not.
+fn system_dlkm(root: &Path, release: &str) -> PathBuf {
+    let flat = root.join("system_dlkm/flatten/lib/modules");
+    let by_release = root.join("system_dlkm/lib/modules").join(release);
+    match !release.is_empty() && by_release.join("modules.dep").is_file() && !flat.is_dir() {
+        true => by_release,
+        false => flat,
+    }
 }
 
 /// Load `names` (module names without `.ko`) with their dependencies. Each
@@ -181,5 +202,24 @@ mod tests {
     #[test]
     fn strips_paths_to_basenames() {
         assert_eq!(basename("kernel/drivers/foo/bar.ko"), "bar.ko");
+    }
+
+    #[test]
+    fn the_kernels_own_modules_are_found_in_either_layout_of_system_dlkm() {
+        let root = std::env::temp_dir().join(format!("skyward-system-dlkm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let release = "6.1.172-android14-11-g87c0a9ca734b-ab16116086";
+        assert_eq!(system_dlkm(&root, release), root.join("system_dlkm/flatten/lib/modules"), "as before, where nothing is mounted");
+        let by_release = root.join("system_dlkm/lib/modules").join(release);
+        std::fs::create_dir_all(by_release.join("kernel/net/rfkill")).unwrap();
+        std::fs::write(by_release.join("modules.dep"), "kernel/net/rfkill/rfkill.ko:\n").unwrap();
+        std::fs::write(by_release.join("kernel/net/rfkill/rfkill.ko"), "").unwrap();
+        assert_eq!(system_dlkm(&root, release), by_release, "android14's layout, as the FP6 has it");
+        assert_eq!(system_dlkm(&root, ""), root.join("system_dlkm/flatten/lib/modules"), "no release read");
+        let graph = parse_dep(system_dlkm(&root, release)).unwrap();
+        assert_eq!(graph.resolve_path("rfkill.ko"), Some(by_release.join("kernel/net/rfkill/rfkill.ko")), "found under the build tree's folders");
+        std::fs::create_dir_all(root.join("system_dlkm/flatten/lib/modules")).unwrap();
+        assert_eq!(system_dlkm(&root, release), root.join("system_dlkm/flatten/lib/modules"), "the flat folder wins where both are");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

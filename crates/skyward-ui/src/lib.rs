@@ -1,4 +1,11 @@
+/// Whether this build updates Skyward from its releases on GitHub. The FP6
+/// build does not: the update page is offered nowhere, asking GitHub and
+/// writing a build are refused at every step, and nothing turns it on
+/// but building with the `self-update` feature.
+pub const SELF_UPDATE: bool = cfg!(feature = "self-update");
+
 pub mod app;
+pub mod boot;
 pub mod canvas;
 pub mod charge;
 pub mod color;

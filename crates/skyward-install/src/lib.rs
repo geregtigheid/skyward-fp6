@@ -59,6 +59,22 @@ pub const ENGINE_LOG: &str = "/skyward/run/update_engine.log";
 /// recovery service's own folder.
 pub const SCRIPT_LOG: &str = "/skyward/run/install-script.log";
 
+/// The partitions no image is written to, as the phone's description
+/// lists them.
+static PROTECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Name the partitions no image is written to, once, as the recovery
+/// starts: the bootloader's chain and the like, which Linux does not know
+/// the bootloader locks.
+pub fn protect(names: Vec<String>) {
+    let _ = PROTECTED.set(names);
+}
+
+/// Whether no image is written to the partition `name`.
+pub fn protected(name: &str) -> bool {
+    PROTECTED.get().is_some_and(|names| names.iter().any(|n| n == name))
+}
+
 /// What the screen asks of an install besides the package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -220,6 +236,8 @@ pub enum Refusal {
     OlderPatch { package: String, installed: String },
     /// An image that fits no partition this phone has.
     NoPartition,
+    /// An image named for a partition the recovery never writes: its name.
+    Protected(String),
     /// Too little charge to install safely: the level, and whether a
     /// charger is in.
     Battery { level: u8, charging: bool },

@@ -125,6 +125,31 @@ mod tests {
         assert_eq!(app.screen(), Screen::Fastboot, "there is nothing to go back to");
     }
 
+    // dev8.2: the fastboot page keeps the phone's own fastboot ways, a
+    // short press taking the choice, however long held; every other page
+    // keeps the hold, and says nothing of it here.
+    #[test]
+    fn only_the_fastboot_page_takes_a_choice_on_a_short_press() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Fastboot, W, H, PPD);
+        app.state.vibrate = true;
+        lit(&mut app, &f, &i);
+        press(&mut app, Key::VolumeDown, 0);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(FASTBOOT_CHOICES[1].1)));
+        app.key(Key::Power, 0);
+        app.tick(CHORD_MS);
+        assert_ne!(app.deadline(CHORD_MS), Some(POWER_HOLD_MS), "no hold is timed here");
+        assert!(app.tick(POWER_HOLD_MS).is_empty(), "nor ticks the motor");
+        assert_eq!(app.key_up(Key::Power, POWER_RESET_MS + 500), vec![Effect::EnterRecovery], "held long, it still takes the choice as it comes up");
+        assert!(app.toast.is_none(), "no hint of the hold here");
+        // Elsewhere a short press turns the panel off and takes nothing.
+        let mut app = App::new(Screen::Reboot, W, H, PPD);
+        app.frame(&f, &i);
+        light_on(&mut app, &f, &i, Stop::Hit(Action::Confirm(Confirm::Reboot)));
+        assert_eq!(press(&mut app, Key::Power, 0), vec![Effect::Ticks]);
+        assert!(!app.display_on());
+    }
+
     #[test]
     fn the_recovery_comes_up_from_fastboot_at_the_home_page() {
         let (f, i) = (fonts(), info());
@@ -137,7 +162,8 @@ mod tests {
         assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Open(Screen::Search))), "the keys go on working the pages");
         app.touch(Touch::Down(W as f32 / 2.0, 200.0), &f, 0);
         app.touch(Touch::Up, &f, 0);
-        assert_eq!(press(&mut app, Key::Power, 0), vec![Effect::Ticks]);
-        assert!(!app.display_on(), "with the light put out, power turns the panel off");
+        assert!(hold_power(&mut app, 0).is_empty());
+        assert!(app.display_on() && !app.keys, "with the light put out, a hold works nothing and lights nothing");
+        assert_eq!(app.screen(), Screen::Home);
     }
 }

@@ -1,9 +1,13 @@
 //! The entries of one storage the computer has been told of: a handle for
 //! each file and folder, given as the computer reads folders and kept to
 //! the same entry while it is renamed or moved; the folders read are
-//! followed as other programs change them.
+//! followed as other programs change them. Storages offered together take
+//! their handles from one count, so that no two entries of any of them
+//! share one, and none is given again while the count lasts.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -49,12 +53,21 @@ struct Folder {
     watch: Option<i32>,
 }
 
+/// The count handles are taken from, which storages share.
+pub type Handles = Arc<AtomicU32>;
+
+/// A count of handles from the first, 1: none is 0, which names no object,
+/// or 0xFFFFFFFF, which names all.
+pub fn handles() -> Handles {
+    Arc::new(AtomicU32::new(1))
+}
+
 pub struct Store {
     top: PathBuf,
     entries: HashMap<u32, Entry>,
     /// The top folder's own entries.
     root: Folder,
-    next: u32,
+    next: Handles,
     watch: Watch,
     /// Changes found while reading folders again, told with the next ones.
     found: Vec<Change>,
@@ -62,7 +75,12 @@ pub struct Store {
 
 impl Store {
     pub fn new(top: PathBuf) -> io::Result<Store> {
-        Ok(Store { top, entries: HashMap::new(), root: Folder::default(), next: 1, watch: Watch::new()?, found: Vec::new() })
+        Store::sharing(top, handles())
+    }
+
+    /// The store of the storage at `top`, taking handles from `next`.
+    pub fn sharing(top: PathBuf, next: Handles) -> io::Result<Store> {
+        Ok(Store { top, entries: HashMap::new(), root: Folder::default(), next, watch: Watch::new()?, found: Vec::new() })
     }
 
     pub fn top(&self) -> &Path {
@@ -190,14 +208,21 @@ impl Store {
 
     /// A new entry in `folder`, which takes the place of any of its name.
     pub fn add(&mut self, folder: u32, name: OsString, is_folder: bool) -> u32 {
-        if let Some(old) = self.child(folder, &name) {
+        let h = self.next.fetch_add(1, Ordering::Relaxed);
+        assert!(h != 0 && h != u32::MAX, "the recovery names fewer than four billion entries while it runs");
+        self.attach(folder, name, is_folder, h);
+        h
+    }
+
+    /// An entry of another storage, moved into `folder` here under `name`,
+    /// keeping its handle `h`; what it holds is read again as asked for.
+    /// It takes the place of any entry of its name.
+    pub fn attach(&mut self, folder: u32, name: OsString, is_folder: bool, h: u32) {
+        if let Some(old) = self.child(folder, &name).filter(|&old| old != h) {
             self.remove(old);
         }
-        let h = self.next;
-        self.next = self.next.checked_add(1).expect("a session names fewer than four billion entries");
         self.folder_mut(folder).expect("entries go into a known folder").entries.insert(name.clone(), h);
         self.entries.insert(h, Entry { parent: folder, name, folder: is_folder.then(Folder::default) });
-        h
     }
 
     /// Forget an entry, and everything in it.

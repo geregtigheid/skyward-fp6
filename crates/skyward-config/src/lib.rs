@@ -26,14 +26,28 @@ pub mod ramdisk {
     /// stock recovery does not carry, and unzip, whose stock version holds
     /// all that `-p` takes out in memory. Each is a link to the recovery
     /// service binary beside it, which runs the command it is started as.
-    pub const COMMANDS: [&str; 5] =
-        ["system/bin/7za", "system/bin/avbctl", "system/bin/resetprop", "system/bin/unzip", "system/bin/zstd"];
+    /// blkid as well, which hands the stock toybox's the phone's block
+    /// devices where Android keeps them.
+    pub const COMMANDS: [&str; 7] = [
+        "system/bin/7za",
+        "system/bin/avbctl",
+        "system/bin/blkid",
+        "system/bin/hexdump",
+        "system/bin/resetprop",
+        "system/bin/unzip",
+        "system/bin/zstd",
+    ];
+    /// The stock recovery's toybox, whose blkid the recovery's own runs.
+    pub const TOYBOX: &str = "system/bin/toybox";
     /// The first property file init loads in recovery mode.
     pub const PROP_DEFAULT: &str = "prop.default";
     /// The scheduling profiles libprocessgroup reads.
     pub const TASK_PROFILES: &str = "system/etc/task_profiles.json";
     /// The init rules that set up file transfer's USB function.
     pub const MTP_RC: &str = "system/etc/init/skyward-mtp.rc";
+    /// The SELinux policy init loads in recovery mode, whole, as a recovery
+    /// ramdisk carries no parts of a policy to compile.
+    pub const SEPOLICY: &str = "sepolicy";
 
     /// Whether the running root is Skyward's recovery ramdisk.
     pub fn in_recovery() -> bool {
@@ -84,7 +98,30 @@ pub struct DeviceConfig {
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
+    /// The SELinux policy the image's init loads, on phones whose stock
+    /// recovery enforces it on what Skyward does.
+    #[serde(default)]
+    pub selinux: Selinux,
 }
+
+/// What the packer changes in the SELinux policy of the stock recovery.
+/// Skyward runs the phone's own programs from its own process, in the
+/// recovery's domain, and loads modules and sets up the data partition
+/// there; the stock recoveries it was first built for let it, as their
+/// policy is not enforced. Where a stock recovery enforces a policy that
+/// leaves the recovery's domain none of that, as the FP6's
+/// does, the domains named here are made permissive in the image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Selinux {
+    /// The domains made permissive, by their type's name; `*` alone makes
+    /// every type permissive, as a recovery that does not enforce its
+    /// policy is.
+    #[serde(default)]
+    pub permissive: Vec<String>,
+}
+
+/// The word in `[selinux] permissive` that stands for every domain.
+pub const EVERY_DOMAIN: &str = "*";
 
 /// The stock build a recovery is made on: the phone maker's full update
 /// package of it, whose recovery partition the recovery is built on top
@@ -192,6 +229,11 @@ pub struct Backup {
     /// A `*` stands for any one name.
     #[serde(default)]
     pub data_skipped: Vec<String>,
+    /// Of `efs`, the partitions a backup keeps and a restore never writes
+    /// back, of any backup, by any way the recovery restores: their copy is
+    /// for the user to look at, not for the recovery to put back.
+    #[serde(default)]
+    pub never_restored: Vec<String>,
 }
 
 /// What erasing on the wipe page takes in beyond the places every Android
@@ -301,6 +343,12 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+    /// The panel's normal maximum as a share of its backlight's range, on
+    /// phones whose panel's node in the device tree gives none: the point
+    /// the stock system's display configuration has high brightness mode
+    /// start at, which its slider does not reach.
+    #[serde(default)]
+    pub normal_brightness: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -313,11 +361,18 @@ pub struct Modules {
     /// source's modules.dep and load first.
     #[serde(default)]
     pub load: Vec<String>,
+    /// Modules loaded on a thread of their own while the recovery goes on
+    /// bringing the phone up (dev8.3): one whose driver takes long to start
+    /// its device, as the FP6's touchscreen driver sleeps ten seconds
+    /// first, holds up nothing else. The pages show once the touchscreen
+    /// such a module brings has come up, or once loading it has ended.
+    #[serde(default)]
+    pub background: Vec<String>,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { sources: default_module_sources(), load: Vec::new() }
+        Self { sources: default_module_sources(), load: Vec::new(), background: Vec::new() }
     }
 }
 
@@ -340,6 +395,15 @@ pub struct Partitions {
     /// them starts.
     #[serde(default)]
     pub mounted: Vec<String>,
+    /// Partitions the recovery never writes, by their names without a
+    /// slot's suffix: the bootloader's chain and the secure world's, which
+    /// the bootloader keeps locked as critical, and the phone's own records.
+    /// The install page offers none of them for an image named for one,
+    /// and a restore writes none of them. Linux itself does not know the
+    /// bootloader's lock, so without this a file named `abl.img` would be
+    /// written to abl.
+    #[serde(default)]
+    pub protected: Vec<String>,
 }
 
 /// A program from the phone's own partitions that the recovery keeps
@@ -398,6 +462,12 @@ pub struct Service {
     /// names it: it keeps these alone, through its change of user.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The program starts as soon as the partitions it runs from are
+    /// mounted, before the modules load and before the service directories
+    /// are told of anything (dev8.3), as the phone's own init starts it
+    /// early in its boot: it waits on nothing they give.
+    #[serde(default)]
+    pub early: bool,
 }
 
 /// The kernel's capabilities, by the names init's capabilities lines give
@@ -526,6 +596,11 @@ impl DeviceConfig {
             let name = &firmware.partition;
             ensure!(!name.is_empty() && !name.contains('/'), "[firmware] partition: {name} is not a partition's name");
         }
+        for name in &cfg.partitions.protected {
+            ensure!(!name.is_empty() && !name.contains('/'), "[partitions] protected: {name} is not a partition's name");
+            ensure!(!name.ends_with("_a") && !name.ends_with("_b"), "[partitions] protected: {name} names one slot's; both are protected by the name alone");
+            ensure!(!cfg.backup.efs.contains(name), "[partitions] protected: {name} is among the partitions [backup] efs restores");
+        }
         for name in &cfg.partitions.mounted {
             ensure!(!name.is_empty() && !name.contains('/'), "[partitions] mounted: {name} is not a partition's name");
         }
@@ -537,6 +612,13 @@ impl DeviceConfig {
                 s.path
             );
         }
+        for name in &cfg.modules.background {
+            ensure!(!cfg.modules.load.contains(name), "[modules] {name} is loaded at once and in the background both");
+        }
+        for s in cfg.services.iter().filter(|s| s.early) {
+            let directory = s.ready_service.is_some() || s.ready_hardware_service.is_some() || !s.registers.is_empty();
+            ensure!(!directory, "[[service]] {}: a program started early starts before the service directories are told of anything", s.path);
+        }
         for s in &cfg.services {
             ensure!(s.user.is_none() || !s.groups.is_empty(), "[[service]] {}: a program given a user is given its group too", s.path);
             for name in s.user.iter().chain(&s.groups) {
@@ -545,6 +627,9 @@ impl DeviceConfig {
             for name in &s.capabilities {
                 ensure!(capability(name).is_some(), "[[service]] {}: {name} is not a capability init knows", s.path);
             }
+        }
+        for name in &cfg.backup.never_restored {
+            ensure!(cfg.backup.efs.contains(name), "[backup] never_restored: {name} is not among the partitions efs backs up");
         }
         for folder in &cfg.backup.data_skipped {
             let path = Path::new(folder);
@@ -591,6 +676,20 @@ impl DeviceConfig {
                 stock.recovery.len() == 64 && stock.recovery.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "[stock] recovery: {} is not a SHA-256 in lowercase hex",
                 stock.recovery
+            );
+        }
+        if let Some(share) = cfg.display.normal_brightness {
+            ensure!(share > 0.0 && share <= 1.0, "[display] normal_brightness: {share} is not a share above 0 and at most 1");
+        }
+        let permissive = &cfg.selinux.permissive;
+        ensure!(
+            !permissive.iter().any(|d| d == EVERY_DOMAIN) || permissive.len() == 1,
+            "[selinux] permissive: {EVERY_DOMAIN} stands for every domain, and is given alone"
+        );
+        for name in permissive.iter().filter(|d| *d != EVERY_DOMAIN) {
+            ensure!(
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "[selinux] permissive: {name:?} is not a type's name"
             );
         }
         if let Some(wlan) = &cfg.wlan {
@@ -704,6 +803,74 @@ mod tests {
             assert!(with(&format!("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"{bad}\"]")).is_err(), "{bad} is refused");
         }
         assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().owners.is_empty(), "a phone may need none");
+    }
+
+    #[test]
+    fn parses_fp6() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/FP6.toml")).unwrap();
+        assert_eq!((cfg.device.codename.as_str(), cfg.device.brand.as_str()), ("FP6", "Fairphone"));
+        assert_eq!(cfg.device.model, "Fairphone (Gen. 6 / 6+)", "both editions run this firmware; it cannot tell them apart");
+        assert_eq!(cfg.device.soc.as_ref().map(|s| s.en.as_str()), Some("Snapdragon® 7s Gen 3 / Gen 4 Mobile Platform"));
+        assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1116, 2484, 480));
+        assert_eq!(cfg.display.normal_brightness, Some(0.85), "high brightness mode starts there");
+        assert!(cfg.modules.load.is_empty());
+        assert_eq!(cfg.modules.background, ["eswin_ts"], "ESWIN's driver is the touchscreen's, and sleeps ten seconds first (dev8.3)");
+        assert!(cfg.modules.sources.iter().any(|s| s == "system_dlkm"), "rfkill is the kernel's own");
+        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into() }));
+        assert_eq!(cfg.partitions.mounted, ["persist"]);
+        for name in ["abl", "xbl", "xbl_config", "tz", "hyp", "devcfg", "keymaster", "uefi", "uefisecapp", "devinfo", "frp"] {
+            assert!(cfg.partitions.protected.iter().any(|p| p == name), "{name} is never written");
+        }
+        for name in ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "recovery", "modem", "persist", "misc"] {
+            assert!(!cfg.partitions.protected.iter().any(|p| p == name), "{name} is written by updates, restores or the recovery itself");
+        }
+        let paths: Vec<&str> = cfg.services.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/vendor/bin/pd-mapper", "/vendor/bin/sh", "/vendor/bin/sh"], "the mapper, the audio DSP, the system's settings for after start");
+        let dsp = &cfg.services[1];
+        assert!(dsp.oneshot && dsp.args[0] == "-c" && dsp.args[1].contains("3000000.remoteproc-adsp") && dsp.args[1].ends_with("; true"), "the DSP is started and nothing waits on how");
+        let early: Vec<bool> = cfg.services.iter().map(|s| s.early).collect();
+        assert_eq!(early, [true, true, false], "the mapper and the DSP start early, for the battery to be there as the health service looks (dev8.3)");
+        if let Ok(out) = std::env::var("SKYWARD_FP6_DSP_SCRIPT") {
+            std::fs::write(out, &dsp.args[1]).unwrap();
+        }
+        let wlan = cfg.wlan.expect("the FP6's WLAN is described");
+        assert_eq!(wlan.modules, ["rfkill", "qca_cld3_qca6750"]);
+        assert!(wlan.writes.is_empty(), "icnss2 starts the WPSS as it probes");
+        assert_eq!(cfg.backup.efs, ["modemst1", "modemst2", "fsg", "fsc", "persist"]);
+        assert_eq!(cfg.backup.never_restored, ["persist"], "persist is backed up and never restored");
+        assert_eq!(
+            cfg.backup.data_skipped,
+            ["vendor/tzstorage", "vendor/qtee", "vendor_de/*/facedata"],
+            "the secure world's storage and its apps', and the face templates beside the fingerprints'"
+        );
+        assert_eq!(cfg.selinux.permissive, [EVERY_DOMAIN], "its stock recovery enforces a policy that leaves Skyward none of it");
+        assert_eq!((cfg.haptics, cfg.logd, cfg.update), (None, None, None), "not yet");
+        let stock = cfg.stock.expect("the stock build its recovery is made on");
+        assert_eq!(stock.version, "FP6.QREL.16.115.0");
+        assert!(stock.package.starts_with("https://android-builds.fairphone.com/FP6/") && stock.package.ends_with("-factory.zip"), "{}", stock.package);
+        assert_eq!(stock.recovery, "d6181447f050d2ca3f5f0c103d787d4cda3be42c2791237547bc20b782adcbb4");
+    }
+
+    #[test]
+    fn a_normal_brightness_is_a_share_of_the_range() {
+        let with = |v: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[display]\nnormal_brightness = {v}\n"));
+        assert_eq!(with("0.85").unwrap().display.normal_brightness, Some(0.85));
+        assert_eq!(with("1.0").unwrap().display.normal_brightness, Some(1.0));
+        for bad in ["0.0", "-0.5", "1.5"] {
+            assert!(with(bad).is_err(), "{bad} is refused");
+        }
+        assert_eq!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().display.normal_brightness, None, "the device tree's, unless said");
+    }
+
+    #[test]
+    fn permissive_domains_are_named_plainly_or_all_at_once() {
+        let with = |list: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[selinux]\npermissive = {list}\n"));
+        assert_eq!(with("[\"recovery\", \"adbd\", \"su\"]").unwrap().selinux.permissive, ["recovery", "adbd", "su"]);
+        assert_eq!(with("[\"*\"]").unwrap().selinux.permissive, [EVERY_DOMAIN]);
+        assert!(with("[\"*\", \"su\"]").is_err(), "every domain, and then one again");
+        assert!(with("[\"u:r:su:s0\"]").is_err(), "a context, not a type");
+        assert!(with("[\"\"]").is_err());
+        assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().selinux.permissive.is_empty(), "the stock policy, unless said");
     }
 
     #[test]
@@ -856,6 +1023,11 @@ mod tests {
         assert!(with("by-name/persist").is_err());
         assert!(with("").is_err());
         assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().partitions.mounted.is_empty(), "a phone may need none");
+        let protect = |v: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[partitions]\nprotected = [{v}]\n[backup]\nefs = [\"persist\"]\n"));
+        assert_eq!(protect("\"abl\", \"xbl\"").unwrap().partitions.protected, ["abl", "xbl"]);
+        assert!(protect("\"abl_a\"").is_err(), "a slot's own name");
+        assert!(protect("\"persist\"").is_err(), "a partition a restore of EFS writes");
+        assert!(protect("\"\"").is_err());
     }
 
     #[test]
@@ -898,6 +1070,8 @@ mod tests {
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"/data/vendor\"]\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"vendor/../system\"]\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"vendor_de/*/fpdata\"]\n")).is_ok());
+        assert!(DeviceConfig::parse(&format!("{base}[backup]\nefs = [\"persist\"]\nnever_restored = [\"persist\"]\n")).is_ok());
+        assert!(DeviceConfig::parse(&format!("{base}[backup]\nefs = [\"modemst1\"]\nnever_restored = [\"persist\"]\n")).is_err(), "only what efs backs up");
     }
 
     #[test]
@@ -987,5 +1161,19 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    /// dev8.3: a module is loaded at once or in the background, not both,
+    /// and a program started early waits on no service directory.
+    #[test]
+    fn modules_loaded_in_the_background_and_programs_started_early_are_checked() {
+        let base = "[device]\ncodename = \"x\"\n";
+        assert!(DeviceConfig::parse(&format!("{base}[modules]\nload = [\"a\"]\nbackground = [\"a\"]\n")).is_err());
+        let cfg = DeviceConfig::parse(&format!("{base}[modules]\nload = [\"a\"]\nbackground = [\"b\"]\n")).unwrap();
+        assert_eq!((cfg.modules.load.as_slice(), cfg.modules.background.as_slice()), (&["a".to_string()][..], &["b".to_string()][..]));
+        let early = format!("{base}[[service]]\npath = \"/vendor/bin/x\"\nearly = true\n");
+        assert!(DeviceConfig::parse(&early).unwrap().services[0].early);
+        assert!(DeviceConfig::parse(&format!("{early}ready_service = \"x/default\"\n")).is_err());
+        assert!(!DeviceConfig::parse(&format!("{base}[[service]]\npath = \"/x\"\n")).unwrap().services[0].early, "programs start late unless they say otherwise");
     }
 }

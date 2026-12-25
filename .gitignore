@@ -15,3 +15,9 @@ NOTES.md
 TODO.md
 *.draft.md
 notes/
+
+# Fairphone's firmware stays out of the repository: its factory packages, and
+# partition images taken out of them (the build keeps those under target/).
+*-factory.zip
+/stock/
+/*.img

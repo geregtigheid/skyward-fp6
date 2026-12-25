@@ -2501,6 +2501,7 @@ dependencies = [
  "sha2 0.10.9",
  "skyward-files",
  "tar",
+ "tempfile",
  "toml",
 ]
 
@@ -2535,6 +2536,16 @@ dependencies = [
  "libc",
  "lz4_flex 0.14.0",
  "tempfile",
+]
+
+[[package]]
+name = "skyward-check"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "hex",
+ "sha2 0.10.9",
+ "skyward-backup",
 ]
 
 [[package]]
@@ -2645,6 +2656,7 @@ dependencies = [
  "skyward-block",
  "skyward-files",
  "skyward-sys",
+ "tempfile",
  "zerocopy",
 ]
 
@@ -2695,6 +2707,8 @@ dependencies = [
  "skyward-programs",
  "tempfile",
  "unpayload",
+ "ureq",
+ "zip 8.6.0",
 ]
 
 [[package]]
@@ -2946,8 +2960,6 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 [[package]]
 name = "tar"
 version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",

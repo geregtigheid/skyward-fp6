@@ -105,6 +105,14 @@ pub struct Visible {
     pub filesystem: String,
 }
 
+impl Visible {
+    /// Whether it is a folder of the recovery's own root bound there, as
+    /// [`vacate`] binds one where a card was taken out.
+    pub fn vacant(&self) -> bool {
+        self.filesystem == "rootfs"
+    }
+}
+
 /// The room in a filesystem, in bytes: all of it, what no file takes, and
 /// the part of that left for files other than the system's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +224,20 @@ mod sys {
     pub fn umount_detach(target: &Path) -> Result<()> {
         if unsafe { libc::umount2(cstr(target)?.as_ptr(), libc::MNT_DETACH) } != 0 {
             return Err(os_error()).with_context(|| format!("detach {}", target.display()));
+        }
+        Ok(())
+    }
+
+    /// Show the empty folder `empty`, read-only, at `target`, where nothing
+    /// is shown any longer, as where a card was taken out: what is written
+    /// under its path is refused there, rather than kept in the recovery's
+    /// memory as the folder beneath would keep it.
+    pub fn vacate(target: &Path, empty: &Path) -> Result<()> {
+        fs::create_dir_all(empty).with_context(|| format!("create {}", empty.display()))?;
+        bind(empty, target)?;
+        if let Err(e) = remount(target, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY, "read-only") {
+            let _ = umount(target);
+            return Err(e);
         }
         Ok(())
     }
@@ -579,6 +601,10 @@ mod sys {
         bail!("this host does not unmount {}", target.display())
     }
 
+    pub fn vacate(target: &Path, _empty: &Path) -> Result<()> {
+        bail!("this host does not mount {}", target.display())
+    }
+
     pub fn umount_detach_over(target: &Path) -> Result<()> {
         bail!("this host does not unmount {}", target.display())
     }
@@ -622,7 +648,7 @@ mod sys {
 
 pub use sys::{
     bind, holders, holding, is_mount_point, mount, mount_ids, mount_ro, mount_ro_over, points_of, release, remount_writable, restore,
-    umount, umount_detach, umount_detach_over, umount_over, visible,
+    umount, umount_detach, umount_detach_over, umount_over, vacate, visible,
 };
 
 #[cfg(test)]

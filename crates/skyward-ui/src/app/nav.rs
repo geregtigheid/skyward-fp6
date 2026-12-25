@@ -13,10 +13,154 @@ impl App {
         self.push(screen);
     }
 
+    /// Open `screen` over the pages open. A page is open once at most: one
+    /// open already, further down, is gone back to, the pages over it
+    /// leaving as going back leaves them, and shows what it is opened with
+    /// now (dev8.3: a restore begun again from its end left a page of the
+    /// backup under the next, whose backup the first went back from took
+    /// with it, and going back on came to it with none to show; dev8.2
+    /// acceptance, G). Pages over it with work under way stay, the page
+    /// opening over them, and why is noted.
     pub(super) fn push(&mut self, screen: Screen) {
+        if let Some(k) = self.stack.iter().position(|(s, ..)| *s == screen) {
+            let over: Vec<Screen> = self.stack[k + 1..].iter().map(|(s, ..)| *s).collect();
+            match over.iter().copied().find(|&s| self.busy(s)) {
+                Some(busy) => self.notes.push(format!("the {screen:?} page opens again over {busy:?}, whose work goes on; the one open further down stays")),
+                None => {
+                    for s in over.into_iter().rev() {
+                        self.forget(s);
+                    }
+                    self.stack.truncate(k);
+                }
+            }
+        }
         self.stack.push((screen, 0.0, Focus::Unset));
         self.settle_page();
         self.refresh();
+    }
+
+    /// What `screen` shows that the state no longer holds, where it shows
+    /// something only the state holds: such a page is never drawn
+    /// (dev8.3). Every page whose drawing takes something of the state as
+    /// given is here.
+    pub(super) fn lacks(&self, screen: Screen) -> Option<&'static str> {
+        let s = &self.state;
+        match screen {
+            Screen::RestoreBackup if s.restore.is_none() => Some("a backup to show"),
+            Screen::BackupJob if s.backup_job.is_none() => Some("a backup, restore or check to show"),
+            Screen::PartWork if s.part_work.is_none() => Some("work on a partition to show"),
+            Screen::Filesystem if self.fs_row().is_none() => Some("a partition read to show"),
+            Screen::FileInfo | Screen::Permissions if s.file.is_none() => Some("an entry to show"),
+            Screen::Clash if s.clash.is_none() => Some("a clash to show"),
+            Screen::FileJob if s.job.is_none() => Some("work on files to show"),
+            Screen::Editor if s.editor.is_none() => Some("a file to edit"),
+            Screen::Wlan if s.wlan.is_none() => Some("a WLAN brought up"),
+            Screen::WlanPassword if s.joining.is_none() => Some("a network to join"),
+            Screen::WlanAdd if s.adding.is_none() => Some("a network to add"),
+            Screen::WlanNetwork if s.details.is_none() => Some("a network to show"),
+            _ => None,
+        }
+    }
+
+    /// Whether `screen` stands for work under way, or for changes not
+    /// saved, which only going back to it and from it may end: such a page
+    /// is never left out unseen.
+    fn busy(&self, screen: Screen) -> bool {
+        let s = &self.state;
+        match screen {
+            Screen::BackupJob => s.backup_job.as_ref().is_some_and(|j| j.outcome.is_none()),
+            Screen::FileJob => s.job.as_ref().is_some_and(|j| j.outcome.is_none()),
+            Screen::Relabel => s.relabel.as_ref().is_some_and(|j| j.outcome.is_none()),
+            Screen::PartWork => s.part_work.as_ref().is_some_and(|w| w.outcome.is_none()),
+            Screen::Systems => s.systems_work.is_some(),
+            Screen::SkywardUpdate => s.skyward_job.as_ref().is_some_and(|j| j.outcome.is_none()),
+            Screen::Editor => s.editor.as_ref().is_some_and(|e| e.changed),
+            Screen::Installing => !matches!(s.install, Install::Idle),
+            _ => false,
+        }
+    }
+
+    /// Put down what `screen` held as it is left out of the pages open,
+    /// as going back from it puts it down.
+    fn forget(&mut self, screen: Screen) {
+        let s = &mut self.state;
+        match screen {
+            Screen::Mount => s.mount_failure = None,
+            Screen::Slot => s.next_slot = None,
+            Screen::Systems => {
+                s.system_pick = None;
+                s.asking_delete = false;
+            }
+            Screen::Files => s.clip = None,
+            Screen::FileInfo => {
+                s.file = None;
+                s.asking_delete = false;
+            }
+            Screen::Editor => s.editor = None,
+            Screen::Clash => s.clash = None,
+            Screen::WlanPassword => {
+                s.joining = None;
+                s.password.clear();
+            }
+            Screen::WlanNetwork => s.details = None,
+            Screen::WlanAdd => {
+                s.adding = None;
+                s.password.clear();
+            }
+            Screen::FileJob => s.job = None,
+            Screen::Relabel => s.relabel = None,
+            Screen::PartWork => {
+                s.part_work = None;
+                s.fs_action = FsAction::Repair;
+            }
+            Screen::RestoreBackup => {
+                s.restore = None;
+                s.asking_delete = false;
+            }
+            Screen::BackupJob => {
+                s.backup_job = None;
+                s.asking_delete = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Leave out of the pages open each whose state is gone, before the
+    /// page shown is drawn: what it would have shown is not there to show.
+    /// The page shown so left out, the user is told, and where a restore
+    /// that did not end keeps the phone here, its page comes up rather than
+    /// the home page. Why goes to the log; a page left out is a fault to
+    /// find, not a way through (dev8.3).
+    pub(super) fn mend(&mut self) {
+        let gone: Vec<(usize, Screen, &'static str)> = self.stack.iter().enumerate().filter_map(|(k, (s, ..))| self.lacks(*s).map(|w| (k, *s, w))).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let shown = self.screen();
+        for &(k, _, _) in gone.iter().rev() {
+            self.stack.remove(k);
+        }
+        if self.stack.is_empty() {
+            self.stack.push((Screen::Home, 0.0, Focus::Unset));
+        }
+        if self.screen() == Screen::Home && self.state.unfinished.is_some() {
+            self.stack.push((Screen::RestoreUnfinished, 0.0, Focus::Unset));
+        }
+        for (_, screen, what) in &gone {
+            self.notes.push(format!("the {screen:?} page had no {what} and is left out of the pages open; {:?} shows now", self.screen()));
+        }
+        if self.screen() != shown {
+            self.page_gone = true;
+            self.end_turn();
+            self.settle_page();
+            self.refresh();
+        }
+    }
+
+    /// What the pages had to put right since last asked, for the log
+    /// (dev8.3).
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// The page shown gives way to another, opened over it or, `back`, gone
@@ -200,6 +344,7 @@ impl App {
                     return fx;
                 }
                 self.state.backup_job = None;
+                self.state.asking_delete = false;
             }
             _ => {}
         }
@@ -296,6 +441,13 @@ impl App {
                 self.state.layer = Layer::Letters;
                 Vec::new()
             }
+            // The time to start from is the one the clock reads, digits
+            // first.
+            Screen::SetTime => {
+                self.state.time_text = fmt::typed_time(self.state.now, self.state.zone());
+                self.state.layer = Layer::Digits;
+                Vec::new()
+            }
             Screen::Terminal => {
                 self.state.layer = Layer::Letters;
                 if self.term.is_none() {
@@ -317,7 +469,7 @@ impl App {
                 fx
             }
             // Skyward's own page asks GitHub the same way.
-            Screen::SkywardUpdate if matches!(self.state.skyward_check, SkywardCheck::Idle | SkywardCheck::Failed(_)) && self.state.online() => {
+            Screen::SkywardUpdate if crate::SELF_UPDATE && matches!(self.state.skyward_check, SkywardCheck::Idle | SkywardCheck::Failed(_)) && self.state.online() => {
                 self.state.skyward_check = SkywardCheck::Asking;
                 vec![Effect::CheckSkyward]
             }

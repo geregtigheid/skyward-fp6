@@ -312,6 +312,8 @@ mod tests {
             full: Some(5_095_000),
             voltage: Some(4_200_000),
             quick: false,
+            input: None,
+            power: None,
             plugged: false,
         };
         let i = DeviceInfo {

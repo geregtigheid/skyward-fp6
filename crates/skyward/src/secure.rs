@@ -2,7 +2,7 @@
 //! recovery: the libraries their partitions were built against, and a
 //! service directory that knows the phone describes them.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -282,6 +282,13 @@ fn registered() -> Result<Vec<(String, String)>> {
 /// until each name is registered once more. A restart through init waits
 /// out the pause it keeps between two starts of a service, seconds after
 /// the service last started; stopping it and starting it does not.
+///
+/// What had registered are the stock recovery's own services, which init
+/// runs: none of them is one the recovery itself uses to reach the phone's
+/// keys. One that does not register again in time is told of in the kernel
+/// log and the rest goes on, so that the programs that use the phone's keys
+/// still start: the FP6's health service, started again,
+/// did not register within the time given.
 fn register_again(registered: &[(String, String)]) -> Result<()> {
     let services: BTreeSet<&str> = registered.iter().map(|(_, service)| service.as_str()).collect();
     for service in &services {
@@ -294,11 +301,18 @@ fn register_again(registered: &[(String, String)]) -> Result<()> {
     let binder = skyward_binder::driver::Binder::open()?;
     let until = Instant::now() + REGISTER_TIMEOUT;
     for (name, service) in registered {
+        let mut back = true;
         while skyward_binder::service::find(&binder, name)?.is_none() {
-            ensure!(Instant::now() < until, "{name} has not registered again since init started {service} again");
+            if Instant::now() >= until {
+                back = false;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        skyward_sys::kmsg(&format!("{name} registered again from {service}"))?;
+        match back {
+            true => skyward_sys::kmsg(&format!("{name} registered again from {service}"))?,
+            false => skyward_sys::kmsg(&format!("{name} has not registered again since init started {service} again; going on without it"))?,
+        }
     }
     Ok(())
 }

@@ -1,0 +1,16 @@
+[package]
+name = "skyward-check"
+description = "Checks a Skyward backup on a computer, reading it only: each part's bytes and digest, and every entry of its archives as the recovery checks them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+sha2 = "0.10.9"
+skyward-backup = { path = "../skyward-backup" }

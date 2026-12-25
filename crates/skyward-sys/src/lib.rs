@@ -203,6 +203,57 @@ pub fn keep_log(path: &Path) -> Result<()> {
     RUNS_AGAIN.set(again).map_err(|_| anyhow!("the log is kept in a file already"))
 }
 
+/// Where the recovery service's standard error is kept for as long as the
+/// phone stays in recovery, init dropping it otherwise: what it says of
+/// each frame drawn and each touch followed, for adb to read. What it held
+/// before it last grew too large is beside it, at `stderr.log.1`.
+pub const STDERR_LOG: &str = "/skyward/run/stderr.log";
+
+/// How large the kept standard error grows before it starts afresh.
+const STDERR_MOST: u64 = 8 << 20;
+
+/// Send standard error to the file at `path`, after what an earlier run of
+/// the recovery service left there. The programs the recovery starts are
+/// given none of their own, and so write none of it.
+pub fn keep_stderr(path: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = OpenOptions::new().create(true).append(true).open(path).with_context(|| format!("open {}", path.display()))?;
+    if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("send standard error to {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Start the standard error kept at `path` afresh once it is larger than
+/// [`STDERR_MOST`], what it held moving to `path` with `.1` after it, over
+/// what was there. Standard error that goes elsewhere is left alone.
+pub fn trim_stderr(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDERR_FILENO, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("look at standard error");
+    }
+    if (st.st_size as u64) <= STDERR_MOST {
+        return Ok(());
+    }
+    let kept = std::fs::metadata(path).with_context(|| format!("look at {}", path.display()))?;
+    if kept.ino() != st.st_ino as u64 || kept.dev() != st.st_dev as u64 {
+        return Ok(());
+    }
+    let mut older = path.as_os_str().to_owned();
+    older.push(".1");
+    std::fs::rename(path, &older).with_context(|| format!("move {} aside", path.display()))?;
+    keep_stderr(path)
+}
+
+/// The monotonic time, which the kernel log stamps its records with too,
+/// written as it writes it: seconds, to the microsecond, in brackets.
+pub fn stamp() -> String {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    format!("[{:5}.{:06}]", ts.tv_sec, ts.tv_nsec / 1000)
+}
+
 /// Whether the recovery service runs again since the phone started, as the
 /// log an earlier run of it kept tells. What that run set up in the phone's
 /// drivers is as it left it, a touch controller at rest among it.
@@ -292,6 +343,13 @@ fn records(text: &str, most: usize) -> Vec<&str> {
 
 /// How long the phone has been running, on the clock the kernel stamps its
 /// log with.
+/// Mark how far the recovery has come in starting, as `boot: <what> at
+/// <ms> ms` in the kernel log, the milliseconds on the clock the kernel
+/// stamps its log with (dev8.3): the timeline TEST_DEV8.3 reads.
+pub fn boot_mark(what: &str) -> Result<()> {
+    kmsg(&format!("boot: {what} at {} ms", since_boot()?.as_millis()))
+}
+
 fn since_boot() -> Result<Duration> {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) } != 0 {

@@ -44,6 +44,14 @@ pub fn add_key(mount: &Path, raw: &[u8], wrapped: bool) -> Result<[u8; NAME_BYTE
 /// own files read only once that user's key is let in.
 #[cfg(target_os = "android")]
 pub fn unlocked(dir: &Path) -> Result<bool> {
+    Ok(key_held(dir)? != Some(false))
+}
+
+/// Whether the kernel holds the key `dir` is encrypted with, as it asks
+/// of the filesystem: None where `dir` is not encrypted. Nothing under
+/// `dir` is read for it.
+#[cfg(target_os = "android")]
+pub fn key_held(dir: &Path) -> Result<Option<bool>> {
     use std::os::fd::AsRawFd;
     const GET_POLICY: u32 = 0xc009_6616;
     const GET_KEY_STATUS: u32 = 0xc080_661a;
@@ -64,7 +72,7 @@ pub fn unlocked(dir: &Path) -> Result<bool> {
         // the means to encrypt any, as one that holds a partition the
         // phone keeps plain may be.
         if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
-            return Ok(true);
+            return Ok(None);
         }
         return Err(e).with_context(|| format!("read how {} is encrypted", dir.display()));
     }
@@ -83,7 +91,24 @@ pub fn unlocked(dir: &Path) -> Result<bool> {
     if unsafe { libc::ioctl(folder.as_raw_fd(), GET_KEY_STATUS as libc::Ioctl, status.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("ask whether the key for {} is in", dir.display()));
     }
-    Ok(u32::from_ne_bytes(status[64..68].try_into().expect("four bytes")) == PRESENT)
+    Ok(Some(u32::from_ne_bytes(status[64..68].try_into().expect("four bytes")) == PRESENT))
+}
+
+/// Which of `locked`, the users who set a screen lock, each with whether
+/// the phone made their credential up behind `owner`'s, the owner first,
+/// stay closed where the kernel `holds` the keys of some already: a
+/// recovery started again finds the keys the one before it let in, and
+/// those users' own files read as they are, with nothing asked again. A
+/// user whose key it does not hold stays closed; and since one whose
+/// credential the phone made up opens only behind the owner's own, the
+/// owner stays among those asked while any such user is closed.
+pub fn still_closed(locked: &[(u32, bool)], owner: u32, holds: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut closed: Vec<u32> = locked.iter().map(|&(user, _)| user).filter(|&user| !holds(user)).collect();
+    let behind = locked.iter().any(|&(user, made_up)| made_up && closed.contains(&user));
+    if behind && !closed.contains(&owner) && locked.iter().any(|&(user, _)| user == owner) {
+        closed.insert(0, owner);
+    }
+    closed
 }
 
 /// Whether what a phone says about how it encrypts its files means the
@@ -105,6 +130,26 @@ pub fn recorded_name(path: &Path) -> Result<[u8; NAME_BYTES]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn users_whose_keys_the_kernel_holds_are_not_asked_again() {
+        let held = |users: &'static [u32]| move |user: u32| users.contains(&user);
+        // A fresh start: nothing held, everyone with a lock is asked.
+        assert_eq!(still_closed(&[(0, false), (10, false)], 0, held(&[])), [0, 10]);
+        // Started again after the owner opened their files.
+        assert_eq!(still_closed(&[(0, false), (10, false)], 0, held(&[0])), [10]);
+        assert_eq!(still_closed(&[(0, false)], 0, held(&[0])), Vec::<u32>::new(), "the owner alone, open: nothing asked");
+        // A user whose credential the phone made up behind the owner's,
+        // whose key is not held, opens only behind the owner's: the owner
+        // is asked again though open.
+        assert_eq!(still_closed(&[(0, false), (11, true)], 0, held(&[0])), [0, 11]);
+        assert_eq!(still_closed(&[(0, false), (11, true)], 0, held(&[0, 11])), Vec::<u32>::new());
+        // An owner with no screen lock opens without being asked, and
+        // whoever is behind them with it: nobody else is asked for them.
+        assert_eq!(still_closed(&[(11, true)], 0, held(&[])), [11]);
+        // A key held for a user who is not locked changes nothing.
+        assert_eq!(still_closed(&[(10, false)], 0, held(&[0, 10])), Vec::<u32>::new());
+    }
 
     #[test]
     fn a_phone_says_whether_the_hardware_holds_the_keys() {

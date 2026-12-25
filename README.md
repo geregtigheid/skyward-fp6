@@ -66,8 +66,7 @@ installs Skyward on Xiaomi and Redmi phones. Its installation steps are not the 
 **Not tested:**
 - the Fairphone (Gen. 6) (8 GB, Snapdragon 7s Gen 3). It runs the same FP6 firmware, which is why the names in
   this repository say FP6; that the port works there is an assumption;
-- other firmware versions;
-- a locked bootloader with this image.
+- other firmware versions.
 
 See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) and, for experiments with a locked bootloader,
 [docs/SECURITY.md](docs/SECURITY.md) §4.
